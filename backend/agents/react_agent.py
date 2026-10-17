@@ -1,7 +1,19 @@
 from typing import List, Optional, Any, Dict
-from langchain.agents import AgentExecutor, create_react_agent, Tool
-from langchain_community.chat_models import ChatOllama
-from langchain_core.prompts import PromptTemplate
+
+try:
+    from langchain.agents import AgentExecutor, create_react_agent, Tool
+    from langchain_community.chat_models import ChatOllama
+    from langchain_core.prompts import PromptTemplate
+    LANGCHAIN_AVAILABLE = True
+except ImportError:
+    # LangChain and Ollama are optional.  The standard local RAG pipeline is
+    # the safe default when those services are not installed or running.
+    AgentExecutor = None
+    create_react_agent = None
+    Tool = None
+    ChatOllama = None
+    PromptTemplate = None
+    LANGCHAIN_AVAILABLE = False
 from loguru import logger
 import threading
 
@@ -45,6 +57,13 @@ class MedicalReActAgent:
 
     def _init_agent(self):
         """Initialize the LangChain ReAct Agent"""
+        if not LANGCHAIN_AVAILABLE:
+            logger.info(
+                "LangChain is not installed; using the standard retrieval pipeline"
+            )
+            self.enabled = False
+            return
+
         try:
             # Check availability of Ollama
             logger.info(f"Initializing ReAct Agent with model: {settings.ollama_model}")

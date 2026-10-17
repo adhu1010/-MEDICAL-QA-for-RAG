@@ -3,7 +3,7 @@ Pydantic models for API requests and responses
 """
 from typing import Optional, List, Dict, Any
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class UserMode(str, Enum):
@@ -56,12 +56,49 @@ class MedicalEntity(BaseModel):
 class ProcessedQuery(BaseModel):
     """Query after preprocessing and NER"""
     original_question: str
-    normalized_question: str
-    entities: List[MedicalEntity]
+    normalized_question: str = ""
+    entities: List[MedicalEntity] = Field(default_factory=list)
     query_type: QueryType
     suggested_strategy: RetrievalStrategy
     detected_mode: UserMode = Field(
         UserMode.PATIENT, description="Auto-detected user mode")
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_legacy_values(cls, values: Any) -> Any:
+        """Keep older script payloads compatible with the typed API model."""
+        if not isinstance(values, dict):
+            return values
+
+        values = dict(values)
+        values.setdefault("normalized_question", values.get("original_question", ""))
+
+        values["entities"] = [
+            entity if isinstance(entity, dict) else {
+                "text": str(entity),
+                "entity_type": "UNKNOWN",
+                "confidence": 0.0,
+            }
+            for entity in values.get("entities", [])
+        ]
+
+        query_type_aliases = {"definitional": "definition"}
+        if "query_type" in values:
+            values["query_type"] = query_type_aliases.get(
+                str(values["query_type"]), values["query_type"]
+            )
+
+        strategy_aliases = {
+            "vector": "vector_only",
+            "kg": "kg_only",
+            "sparse": "sparse_only",
+        }
+        if "suggested_strategy" in values:
+            values["suggested_strategy"] = strategy_aliases.get(
+                str(values["suggested_strategy"]), values["suggested_strategy"]
+            )
+
+        return values
 
 
 class RetrievedEvidence(BaseModel):
@@ -103,7 +140,7 @@ class MedicalAnswer(BaseModel):
     question: str
     answer: str
     mode: UserMode
-    sources: List[str]
+    sources: List[str] = Field(default_factory=list)
     confidence: float
     safety_validated: bool
     metadata: Dict[str, Any] = {}

@@ -3,6 +3,7 @@ Sparse retrieval using BM25 for keyword-based matching
 """
 from typing import List, Dict, Any, Optional
 import pickle
+import json
 from pathlib import Path
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -32,8 +33,59 @@ class SparseRetriever:
         # Try to load existing index
         if self.index_path.exists():
             self._load_index()
-        else:
-            logger.info("No existing BM25 index found. Will create on first build.")
+
+        # A small checked-in sample corpus keeps a clean checkout useful.  The
+        # generated pickle remains ignored and is replaced by a real index when
+        # the user runs the data preparation scripts.
+        if self.bm25 is None:
+            self._build_sample_index()
+
+    def _build_sample_index(self) -> None:
+        """Build an in-memory BM25 index from the bundled demo documents."""
+        medquad_file = settings.data_dir / "medquad" / "sample_qa_pairs.json"
+        pubmed_file = settings.data_dir / "pubmed" / "sample_abstracts.json"
+
+        documents: List[str] = []
+        metadatas: List[Dict[str, Any]] = []
+
+        try:
+            if medquad_file.exists():
+                with medquad_file.open("r", encoding="utf-8") as handle:
+                    for item in json.load(handle):
+                        documents.append(
+                            f"Question: {item['question']}\nAnswer: {item['answer']}"
+                        )
+                        metadatas.append({
+                            "source": "MedQuAD",
+                            "category": item.get("category", "General"),
+                            "focus": item.get("focus", "General"),
+                            "question": item.get("question", ""),
+                        })
+
+            if pubmed_file.exists():
+                with pubmed_file.open("r", encoding="utf-8") as handle:
+                    for item in json.load(handle):
+                        documents.append(item.get("abstract", ""))
+                        metadatas.append({
+                            "source": "PubMed",
+                            "pmid": item.get("pmid", ""),
+                            "title": item.get("title", ""),
+                            "journal": item.get("journal", ""),
+                        })
+
+            if documents:
+                logger.info(
+                    "No BM25 index found; building an index from the bundled sample corpus"
+                )
+                self.build_index(
+                    documents=documents,
+                    metadatas=metadatas,
+                    ids=[f"sample_{index}" for index in range(len(documents))],
+                )
+            else:
+                logger.info("No BM25 index or bundled sample corpus found")
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning(f"Unable to build the sample BM25 index: {exc}")
     
     def _tokenize(self, text: str) -> List[str]:
         """

@@ -87,7 +87,10 @@ def test_stats_endpoint(client):
 
 def test_cors_headers(client):
     """Test that CORS headers are properly set"""
-    response = client.get("/api/health")
+    response = client.get(
+        "/api/health",
+        headers={"Origin": "http://localhost:5173"},
+    )
 
     # Check for CORS headers
     headers = response.headers

@@ -56,5 +56,5 @@ def test_processed_query_model():
     )
 
     assert processed.original_question == "What is diabetes?"
-    assert "diabetes" in processed.entities
+    assert processed.entities[0].text == "diabetes"
     assert processed.detected_mode == UserMode.PATIENT

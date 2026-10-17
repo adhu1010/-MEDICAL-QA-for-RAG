@@ -1,0 +1,32 @@
+# Optional integrations for model-backed retrieval and generation.
+# The core application intentionally does not require these packages: it can
+# run offline with the bundled NetworkX graph, BM25 index, and safe fallback
+# answer generator. Install this file only when the corresponding models or
+# services are available.
+-r requirements.lock
+
+chromadb==0.5.23
+faiss-cpu==1.9.0.post1
+sentence-transformers==3.3.1
+transformers==4.48.3
+torch==2.5.1
+langchain==0.3.14
+langchain-community==0.3.14
+langchain-ollama==0.2.2
+ollama==0.4.7
+openai==1.59.7
+tiktoken==0.8.0
+scispacy==0.5.4
+spacy==3.7.5
+neo4j==5.27.0
+py2neo==2021.2.4
+nltk==3.9.1
+rouge-score==0.1.2
+sacrebleu==2.5.1
+pandas==2.2.3
+datasets==3.2.0
+guardrails-ai==0.6.6
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+black==24.10.0
+flake8==7.1.1

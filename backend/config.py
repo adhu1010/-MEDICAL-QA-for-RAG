@@ -1,86 +1,112 @@
+"""Configuration settings for the Medical RAG QA system.
+
+All relative paths are resolved from the application directory instead of the
+process working directory.  This keeps the API working when it is started by
+Uvicorn, Docker, a test runner, or the frontend development script.
 """
-Configuration settings for Medical RAG QA System
-"""
-import os
 from pathlib import Path
-from typing import Optional
-from pydantic_settings import BaseSettings
-from pydantic import Field
+from typing import ClassVar, Optional
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables"""
 
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+        populate_by_name=True,
+        validate_default=True,
+    )
+
+    project_root: ClassVar[Path] = PROJECT_ROOT
+
     # API Keys
-    openai_api_key: Optional[str] = Field(None, env="OPENAI_API_KEY")
-    huggingface_api_key: Optional[str] = Field(None, env="HUGGINGFACE_API_KEY")
+    openai_api_key: Optional[str] = Field(None, validation_alias="OPENAI_API_KEY")
+    huggingface_api_key: Optional[str] = Field(None, validation_alias="HUGGINGFACE_API_KEY")
 
     # Neo4j Configuration
-    neo4j_enabled: bool = Field(False, env="NEO4J_ENABLED")
-    neo4j_uri: str = Field("bolt://localhost:7687", env="NEO4J_URI")
-    neo4j_user: str = Field("neo4j", env="NEO4J_USER")
-    neo4j_password: str = Field("password", env="NEO4J_PASSWORD")
+    neo4j_enabled: bool = Field(False, validation_alias="NEO4J_ENABLED")
+    neo4j_uri: str = Field("bolt://localhost:7687", validation_alias="NEO4J_URI")
+    neo4j_user: str = Field("neo4j", validation_alias="NEO4J_USER")
+    neo4j_password: str = Field("password", validation_alias="NEO4J_PASSWORD")
 
-    # Paths
-    base_dir: Path = Path(__file__).parent.parent
-    data_dir: Path = Field(default_factory=lambda: Path("./data"))
+    # Paths. Relative values are intentionally anchored to PROJECT_ROOT.
+    data_dir: Path = Field(Path("data"), validation_alias="DATA_DIR")
     vector_store_path: Path = Field(
-        default_factory=lambda: Path("./vector_store"))
-    medquad_path: Path = Field(default_factory=lambda: Path("./data/medquad"))
-    pubmed_path: Path = Field(default_factory=lambda: Path("./data/pubmed"))
-    umls_path: Path = Field(default_factory=lambda: Path("./data/umls"))
-    log_file: Path = Field(default_factory=lambda: Path("./logs/app.log"))
+        Path("vector_store"), validation_alias="VECTOR_STORE_PATH")
+    medquad_path: Path = Field(Path("data/medquad"), validation_alias="MEDQUAD_PATH")
+    pubmed_path: Path = Field(Path("data/pubmed"), validation_alias="PUBMED_PATH")
+    umls_path: Path = Field(Path("data/umls"), validation_alias="UMLS_PATH")
+    log_file: Path = Field(Path("logs/app.log"), validation_alias="LOG_FILE")
 
     # Model Configuration
     embedding_model: str = Field(
-        "./models/biobert-base-cased-v1.2", env="EMBEDDING_MODEL")
+        "./models/biobert-base-cased-v1.2", validation_alias="EMBEDDING_MODEL")
 
     # LLM Backend Selection: "ollama" or "huggingface"
     # Use Ollama by default
-    llm_backend: str = Field("ollama", env="LLM_BACKEND")
+    llm_backend: str = Field("ollama", validation_alias="LLM_BACKEND")
 
     # Ollama Configuration (for Meditron and other models)
     ollama_base_url: str = Field(
-        "http://localhost:11434", env="OLLAMA_BASE_URL")
+        "http://localhost:11434", validation_alias="OLLAMA_BASE_URL")
     # Medical-specialized model
-    ollama_model: str = Field("meditron:7b", env="OLLAMA_MODEL")
+    ollama_model: str = Field("meditron:7b", validation_alias="OLLAMA_MODEL")
 
     # HuggingFace Configuration (BioGPT fallback)
     llm_model: str = Field("microsoft/BioGPT-Large",
-                           env="LLM_MODEL")  # BioGPT fallback
-    llm_temperature: float = Field(0.3, env="LLM_TEMPERATURE")
-    llm_max_tokens: int = Field(512, env="LLM_MAX_TOKENS")
+                           validation_alias="LLM_MODEL")  # BioGPT fallback
+    llm_temperature: float = Field(0.3, validation_alias="LLM_TEMPERATURE")
+    llm_max_tokens: int = Field(512, validation_alias="LLM_MAX_TOKENS")
 
     # Offline settings
-    transformers_offline: bool = Field(False, env="TRANSFORMERS_OFFLINE")
+    transformers_offline: bool = Field(False, validation_alias="TRANSFORMERS_OFFLINE")
 
     # Retrieval Settings
-    top_k_vector: int = Field(5, env="TOP_K_VECTOR")
-    
+    top_k_vector: int = Field(5, validation_alias="TOP_K_VECTOR")
+
     # Preprocessing
-    enable_umls_linker: bool = Field(False, env="ENABLE_UMLS_LINKER")
-    top_k_kg: int = Field(3, env="TOP_K_KG")
-    similarity_threshold: float = Field(0.5, env="SIMILARITY_THRESHOLD")
+    enable_umls_linker: bool = Field(False, validation_alias="ENABLE_UMLS_LINKER")
+    top_k_kg: int = Field(3, validation_alias="TOP_K_KG")
+    similarity_threshold: float = Field(0.5, validation_alias="SIMILARITY_THRESHOLD")
 
     # Safety Settings
     enable_safety_reflection: bool = Field(
-        True, env="ENABLE_SAFETY_REFLECTION")
-    enable_content_filter: bool = Field(True, env="ENABLE_CONTENT_FILTER")
+        True, validation_alias="ENABLE_SAFETY_REFLECTION")
+    enable_content_filter: bool = Field(True, validation_alias="ENABLE_CONTENT_FILTER")
 
     # Application Settings
-    app_host: str = Field("0.0.0.0", env="APP_HOST")
-    app_port: int = Field(8000, env="APP_PORT")
-    debug_mode: bool = Field(True, env="DEBUG_MODE")
-    log_level: str = Field("INFO", env="LOG_LEVEL")
+    app_host: str = Field("0.0.0.0", validation_alias="APP_HOST")
+    app_port: int = Field(8000, validation_alias="APP_PORT")
+    debug_mode: bool = Field(True, validation_alias="DEBUG_MODE")
+    log_level: str = Field("INFO", validation_alias="LOG_LEVEL")
 
     # CORS Settings
     cors_origins: list[str] = [
         "http://localhost:3000", "http://localhost:8000"]
 
-    class Config:
-        env_file = str(Path(__file__).parent.parent / ".env")
-        env_file_encoding = "utf-8"
-        case_sensitive = False
+    @field_validator(
+        "data_dir",
+        "vector_store_path",
+        "medquad_path",
+        "pubmed_path",
+        "umls_path",
+        "log_file",
+        mode="before",
+    )
+    @classmethod
+    def resolve_project_path(cls, value: Path | str) -> Path:
+        """Resolve a configured path relative to the project root."""
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else cls.project_root / path
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

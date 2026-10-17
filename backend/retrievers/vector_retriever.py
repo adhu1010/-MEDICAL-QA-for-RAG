@@ -5,7 +5,6 @@ from backend.utils import split_into_chunks, deduplicate_results
 from backend.models import RetrievedEvidence, ProcessedQuery
 from backend.config import settings
 from typing import List, Dict, Any, Optional
-from sentence_transformers import SentenceTransformer
 from loguru import logger
 import os
 
@@ -30,19 +29,36 @@ class VectorRetriever:
             collection_name: ChromaDB collection name
         """
         self.embedding_model_name = embedding_model or settings.embedding_model
+        self.embedding_model = None
+        self.chroma_client = None
+        self.collection = None
 
-        # Initialize embedding model
-        logger.info(f"Loading embedding model: {self.embedding_model_name}")
+        # The embedding stack is optional.  The application has a sparse/KG
+        # fallback so a fresh checkout can start without downloading a model.
         try:
-            self.embedding_model = SentenceTransformer(
-                self.embedding_model_name)
-            logger.info("Embedding model loaded successfully")
-        except Exception as e:
-            logger.warning(
-                f"Failed to load {self.embedding_model_name}, using fallback")
-            self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+            from sentence_transformers import SentenceTransformer
+        except ImportError:
+            logger.info(
+                "sentence-transformers is not installed; vector retrieval is disabled "
+                "and sparse/KG retrieval will be used instead"
+            )
+        else:
+            logger.info(f"Loading embedding model: {self.embedding_model_name}")
+            try:
+                self.embedding_model = SentenceTransformer(
+                    self.embedding_model_name)
+                logger.info("Embedding model loaded successfully")
+            except Exception as exc:
+                logger.warning(
+                    f"Failed to load embedding model {self.embedding_model_name}: {exc}. "
+                    "Vector retrieval will be skipped."
+                )
 
         # Initialize ChromaDB with persistence
+        if self.embedding_model is None:
+            logger.info("Skipping ChromaDB initialization because no embedding model is available")
+            return
+
         try:
             # Suppress pydantic warnings
             import warnings
@@ -51,11 +67,11 @@ class VectorRetriever:
             # Import chromadb with proper error handling
             try:
                 import chromadb
-                chroma_lib = chromadb
-            except ImportError as import_err:
-                logger.error(f"ChromaDB not installed: {import_err}")
-                self.chroma_client = None
-                raise
+            except ImportError:
+                logger.info(
+                    "chromadb is not installed; vector retrieval is disabled"
+                )
+                return
 
             # Create vector store directory if it doesn't exist
             import os
@@ -63,7 +79,7 @@ class VectorRetriever:
 
             # Use PersistentClient for newer ChromaDB versions (>= 0.4.0)
             try:
-                self.chroma_client = chroma_lib.PersistentClient(
+                self.chroma_client = chromadb.PersistentClient(
                     path=str(settings.vector_store_path)
                 )
                 logger.info(
@@ -71,8 +87,8 @@ class VectorRetriever:
             except TypeError:
                 # Fallback for older versions that use different API
                 try:
-                    self.chroma_client = chroma_lib.Client(
-                        chroma_lib.Settings(
+                    self.chroma_client = chromadb.Client(
+                        chromadb.Settings(
                             chroma_db_impl="duckdb+parquet",
                             persist_directory=str(settings.vector_store_path),
                             anonymized_telemetry=False
@@ -91,6 +107,9 @@ class VectorRetriever:
 
         # Get or create collection with cosine similarity
         try:
+            if self.chroma_client is None:
+                return
+
             self.collection = self.chroma_client.get_or_create_collection(
                 name=collection_name,
                 # Use cosine similarity instead of L2

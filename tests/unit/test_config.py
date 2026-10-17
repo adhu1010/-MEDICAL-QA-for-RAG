@@ -2,7 +2,7 @@
 Unit tests for configuration
 """
 import os
-import tempfile
+from pathlib import Path
 from backend.config import Settings
 
 
@@ -15,8 +15,8 @@ def test_settings_default_values():
     assert settings.app_port == 8000
     assert settings.debug_mode is True
     assert settings.log_level == "INFO"
-    assert settings.log_file == "./logs/app.log"
-    assert settings.vector_store_path == "./vector_store"
+    assert settings.log_file == settings.project_root / "logs/app.log"
+    assert settings.vector_store_path == settings.project_root / "vector_store"
     assert settings.top_k_vector == 5
     assert settings.top_k_kg == 3
     assert settings.similarity_threshold == 0.5
@@ -58,8 +58,8 @@ def test_settings_types():
     assert isinstance(settings.app_port, int)
     assert isinstance(settings.debug_mode, bool)
     assert isinstance(settings.log_level, str)
-    assert isinstance(settings.log_file, str)
-    assert isinstance(settings.vector_store_path, str)
+    assert isinstance(settings.log_file, Path)
+    assert isinstance(settings.vector_store_path, Path)
     assert isinstance(settings.top_k_vector, int)
     assert isinstance(settings.top_k_kg, int)
     assert isinstance(settings.similarity_threshold, float)
