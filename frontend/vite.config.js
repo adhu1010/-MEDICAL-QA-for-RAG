@@ -10,6 +10,12 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 5173,
     strictPort: false,
+    watch: {
+      // Polling is opt-in for normal development and is enabled by
+      // start-dev.sh so constrained Linux containers do not exhaust inotify.
+      usePolling: process.env.VITE_USE_POLLING === 'true',
+      interval: 1000,
+    },
     
     // Proxy API requests to backend during development
     proxy: {

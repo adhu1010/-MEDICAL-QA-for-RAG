@@ -37,7 +37,7 @@ trap cleanup EXIT INT TERM
 "$PYTHON_BIN" -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 &
 BACKEND_PID=$!
 
-npm --prefix frontend run dev -- --host 0.0.0.0 &
+VITE_USE_POLLING=true npm --prefix frontend run dev -- --host 0.0.0.0 &
 FRONTEND_PID=$!
 
 wait -n "$BACKEND_PID" "$FRONTEND_PID"
