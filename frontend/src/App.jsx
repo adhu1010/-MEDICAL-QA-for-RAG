@@ -10,12 +10,30 @@ import {
 import { Menu, MessageSquare, Plus, Send, Loader, AlertCircle, TrendingUp, Cpu, Heart, Trash2 } from 'lucide-react';
 import { apiClient } from './api';
 
-// --- Configuration Variables (Sourced from Sandbox Globals) ---
-const firebaseConfig = typeof __firebase_config !== 'undefined'
-  ? JSON.parse(__firebase_config) : {};
+// --- Configuration Variables ---
+const parseFirebaseConfig = () => {
+  const configuredValue = import.meta.env.VITE_FIREBASE_CONFIG
+    || (typeof __firebase_config !== 'undefined' ? __firebase_config : '');
+
+  if (!configuredValue) return {};
+
+  try {
+    return typeof configuredValue === 'string'
+      ? JSON.parse(configuredValue)
+      : configuredValue;
+  } catch (error) {
+    console.warn('Invalid VITE_FIREBASE_CONFIG; using local chat mode.', error);
+    return {};
+  }
+};
+
+const firebaseConfig = parseFirebaseConfig();
+const firebaseEnabled = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
 const initialAuthToken = typeof __initial_auth_token !== 'undefined'
   ? __initial_auth_token : null;
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-rag-app';
+const createLocalId = () => globalThis.crypto?.randomUUID?.()
+  || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
 // FIX 1: Sanitize the appId to ensure it is treated as a single, valid document ID, 
 // preventing Firebase from interpreting internal slashes as path separators.
@@ -47,9 +65,17 @@ const App = () => {
 
   useEffect(() => {
     // 1. Initialize Firebase
-    if (!firebaseConfig.apiKey && Object.keys(firebaseConfig).length === 0) {
-      console.error("Firebase config is missing. Check environment globals.");
-      setError("Firebase not configured. Check environment setup.");
+    if (!firebaseEnabled) {
+      const localChat = {
+        id: createLocalId(),
+        title: 'New Chat',
+        createdAt: new Date(),
+        lastUpdatedAt: new Date(),
+      };
+      setUserId('local-user');
+      setChats([localChat]);
+      setCurrentChatId(localChat.id);
+      setIsAuthReady(true);
       return;
     }
 
@@ -88,6 +114,7 @@ const App = () => {
 
   // Listener for Chat History (Sidebar)
   useEffect(() => {
+    if (!firebaseEnabled) return;
     if (!db || !userId || !isAuthReady) return;
 
     // Use cleanAppId in the collection reference path
@@ -116,6 +143,7 @@ const App = () => {
 
   // Listener for Current Chat Messages
   useEffect(() => {
+    if (!firebaseEnabled) return;
     if (!db || !userId || !currentChatId) {
       setMessages([]);
       return;
@@ -165,8 +193,22 @@ const App = () => {
   // 4. Core Chat Functions
 
   const handleNewChat = useCallback(async () => {
-    if (!db || !userId) return;
+    if (!userId || !isAuthReady) return;
     setIsSidebarOpen(false);
+
+    if (!firebaseEnabled) {
+      const localChat = {
+        id: createLocalId(),
+        title: 'New Chat',
+        createdAt: new Date(),
+        lastUpdatedAt: new Date(),
+      };
+      setChats(prev => [localChat, ...prev]);
+      setCurrentChatId(localChat.id);
+      setMessages([]);
+      setError(null);
+      return;
+    }
 
     // Use cleanAppId in the collection reference path
     const chatsCollectionRef = collection(db, `artifacts/${cleanAppId}/users/${userId}/chats`);
@@ -183,7 +225,7 @@ const App = () => {
       console.error("Error creating new chat:", e);
       setError("Could not start a new chat session.");
     }
-  }, [db, userId]);
+  }, [db, userId, isAuthReady]);
 
   // Call the Medical RAG Backend API
   const callBackendApi = async (query) => {
@@ -229,7 +271,7 @@ const App = () => {
 
   const handleSendMessage = async (e) => {
     e.preventDefault();
-    if (!input.trim() || !db || !userId || isSending) return;
+    if (!input.trim() || !isAuthReady || !userId || isSending) return;
 
     const userMessage = input.trim();
     setInput('');
@@ -237,6 +279,41 @@ const App = () => {
     setError(null);
 
     let chatID = currentChatId;
+
+    if (!firebaseEnabled) {
+      if (!chatID) {
+        chatID = createLocalId();
+        setCurrentChatId(chatID);
+      }
+
+      const userEntry = {
+        id: createLocalId(),
+        text: userMessage,
+        role: 'user',
+        timestamp: new Date(),
+      };
+      setMessages(prev => [...prev, userEntry]);
+      setChats(prev => prev.map(chat => chat.id === chatID
+        ? { ...chat, title: chat.title === 'New Chat' ? `${userMessage.substring(0, 30)}...` : chat.title, lastUpdatedAt: new Date() }
+        : chat));
+
+      try {
+        const modelResponse = JSON.parse(await callBackendApi(userMessage));
+        setMessages(prev => [...prev, {
+          id: createLocalId(),
+          text: modelResponse.text,
+          metadata: modelResponse,
+          role: 'model',
+          timestamp: new Date(),
+        }]);
+      } catch (error) {
+        console.error('Error during local chat processing:', error);
+        setError('An error occurred while fetching the model response.');
+      } finally {
+        setIsSending(false);
+      }
+      return;
+    }
 
     if (!currentChatId || messages.length === 0) {
       const chatsCollectionRef = collection(db, `artifacts/${cleanAppId}/users/${userId}/chats`);
@@ -294,6 +371,17 @@ const App = () => {
   const handleDeleteChat = async (e, chatId) => {
     e.stopPropagation();
     if (!window.confirm("Are you sure you want to delete this chat?")) return;
+
+    if (!firebaseEnabled) {
+      const remainingChats = chats.filter(chat => chat.id !== chatId);
+      setChats(remainingChats);
+      if (currentChatId === chatId) {
+        const nextChat = remainingChats[0];
+        setCurrentChatId(nextChat?.id || null);
+        setMessages([]);
+      }
+      return;
+    }
 
     try {
       const chatDocRef = doc(db, `artifacts/${cleanAppId}/users/${userId}/chats`, chatId);
@@ -410,7 +498,7 @@ const App = () => {
         <div className="p-4 text-xl font-bold flex items-center justify-between text-indigo-700">
           <span className="flex items-center">
             <AlertCircle className="w-6 h-6 mr-2 text-red-500" />
-            BioGPT RAG QA
+            Agentic RAG
           </span>
           <button onClick={() => setIsSidebarOpen(false)} className="lg:hidden p-2 text-gray-600 hover:text-gray-900 rounded-full">
             <Menu className="w-5 h-5" />

@@ -1,34 +1,23 @@
 <!doctype html>
 <html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BioGPT RAG QA (Dev)</title>
-  </head>
-  <body>
-    <div id="root"></div>
 
-    <!-- Dev-only globals: replace values with your Firebase project info -->
-    <script>
-      // __firebase_config must be a JSON string (the app expects JSON.parse)
-      window.__firebase_config = JSON.stringify({
-        apiKey: "AIzaSyAsZ4wlSV1VEOnBg8a9aoYpKEL8HKqwSzA",
-        authDomain: "d-rag-c507c.firebaseapp.com",
-        projectId: "d-rag-c507c",
-        storageBucket: "d-rag-c507c.firebasestorage.app",
-        messagingSenderId: "606824794818",
-        appId: "1:606824794818:web:3a8a4a055ae3edc4ef895b",
-        measurementId: "G-Z3ZJWPBQM2"
-        // add other firebase config fields as needed (storageBucket, messagingSenderId, appId)
-      });
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agentic RAG</title>
+</head>
 
-      // Optionally set an initial custom token for auth; otherwise null will trigger anonymous sign-in
-      window.__initial_auth_token = null;
+<body>
+  <div id="root"></div>
 
-      // Application identifier used by the app (sanitized internally)
-      window.__app_id = "my-rag-app";
-    </script>
+  <!-- Optional runtime globals. Firebase is configured through Vite env vars. -->
+  <script>
+    window.__firebase_config = JSON.stringify({});
+    window.__initial_auth_token = null;
+    window.__app_id = "medical-rag-qa";
+  </script>
 
-    <script type="module" src="/src/main.jsx"></script>
-  </body>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+
 </html>

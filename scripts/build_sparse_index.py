@@ -23,10 +23,15 @@ def load_medquad_documents():
     medquad_file = settings.data_dir / "medquad_processed.json"
     
     if not medquad_file.exists():
-        logger.error(f"MedQuAD processed file not found: {medquad_file}")
-        logger.info("Run 'python scripts/process_medquad.py' first")
-        return [], []
-    
+        # A clean checkout has the small demo corpus but not the generated
+        # full-dataset file. Use the demo data so `make setup` is useful
+        # without a download step.
+        medquad_file = settings.data_dir / "medquad" / "sample_qa_pairs.json"
+        if not medquad_file.exists():
+            logger.error(f"MedQuAD data not found: {medquad_file}")
+            logger.info("Run 'python scripts/process_medquad.py' first")
+            return [], []
+
     logger.info(f"Loading MedQuAD dataset from {medquad_file}")
     
     with open(medquad_file, 'r', encoding='utf-8') as f:

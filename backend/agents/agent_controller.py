@@ -244,11 +244,19 @@ class AgentController:
                     f"Applied Vector weight to {len(vector_evidences)} evidences")
 
             if sparse_evidences:
+                # When dense retrieval is unavailable (the default offline
+                # mode), sparse evidence is the primary document source. Do
+                # not apply the multi-source penalty intended for a full
+                # dense+sparse blend.
+                sparse_weight = (
+                    1.0 if not vector_evidences
+                    else getattr(agent_config, 'FUSION_WEIGHT_SPARSE', 0.5)
+                )
                 for evidence in sparse_evidences:
-                    evidence.confidence *= getattr(agent_config,
-                                                   'FUSION_WEIGHT_SPARSE', 0.5)
+                    evidence.confidence *= sparse_weight
                 logger.info(
-                    f"Applied Sparse weight to {len(sparse_evidences)} evidences")
+                    f"Applied Sparse weight ({sparse_weight}) to "
+                    f"{len(sparse_evidences)} evidences")
 
             # Sort by adjusted confidence
             evidences.sort(key=lambda x: x.confidence, reverse=True)

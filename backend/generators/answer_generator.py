@@ -531,12 +531,11 @@ Provide a detailed, comprehensive answer. First answer the question, then explai
                 # Clean up the evidence text
                 text = evidence.strip()
 
-                # Extract answer from Q&A format if present
-                if 'Q:' in text and 'A:' in text:
-                    # Extract just the answer part
-                    parts = text.split('A:', 1)
-                    if len(parts) > 1:
-                        text = parts[1].strip()
+                # Extract just the answer from common Q&A formats.
+                if "Answer:" in text:
+                    text = text.split("Answer:", 1)[1].strip()
+                elif "A:" in text:
+                    text = text.split("A:", 1)[1].strip()
 
                 # Add to answer
                 answer_parts.append(text)

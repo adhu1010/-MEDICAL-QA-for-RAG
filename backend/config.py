@@ -108,6 +108,14 @@ class Settings(BaseSettings):
         path = Path(value).expanduser()
         return path if path.is_absolute() else cls.project_root / path
 
+    @field_validator("embedding_model", "llm_model", mode="after")
+    @classmethod
+    def resolve_local_model_path(cls, value: str) -> str:
+        """Anchor explicit local model paths without changing hub model IDs."""
+        if value.startswith("./") or value.startswith("../"):
+            return str((cls.project_root / value).resolve())
+        return value
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # Create directories if they don't exist

@@ -1,160 +1,142 @@
-# 🩺 Agentic RAG for Medical Question Answering
+# Agentic RAG Medical QA
 
-## Overview
+An offline-capable medical question-answering demo with a FastAPI backend and
+React/Vite frontend. The default setup uses the checked-in sample corpus, a
+NetworkX medical graph, BM25 retrieval, and a safe evidence-based fallback
+generator. Optional model integrations can be installed when Ollama,
+HuggingFace, ChromaDB, or a Neo4j service is available.
 
-An intelligent Medical Question Answering system that combines **Large Language Models (LLMs)**, **Vector Databases**, and **Medical Knowledge Graphs** to provide accurate, explainable, and safe medical answers.
+> **Medical disclaimer:** This project is for education and research only. It
+> is not a clinical tool or a substitute for professional medical advice.
 
-### Key Features
+## Requirements
 
-- 🤖 **Agentic Decision Layer**: Intelligently chooses retrieval strategies
-- 🔍 **Hybrid Retrieval**: Combines vector search (FAISS) and knowledge graph (Neo4j)
-- 🧠 **Medical NER**: Uses scispaCy for entity recognition and UMLS mapping
-- ✅ **Safety Reflection**: Validates answers for accuracy and safety
-- 👥 **Dual Modes**: Doctor (detailed + citations) and Patient (simplified) modes
-- 📊 **Evaluation Suite**: BLEU, ROUGE, and Faithfulness metrics
+- Python **3.11.2** (pinned in `.python-version`)
+- Node.js 18 or newer and npm
+- Docker and Docker Compose only for the container deployment path
 
-## Architecture
+The repository does not require API keys, Ollama, Neo4j, or model downloads for
+the default local run.
 
-```
-User Query → NER/Preprocessing → Agent Decision → Retrieval (Vector + KG) 
-→ Evidence Fusion → LLM Generation → Safety Reflection → Answer Output
-```
+## Quick start
 
-## Tech Stack
-
-- **Backend**: FastAPI
-- **Vector DB**: ChromaDB with FAISS
-- **Knowledge Graph**: Neo4j 
-- **Embeddings**: BioBERT 
-- **LLM**: BioGPT 
-- **NER**: scispaCy + UMLS
-- **Agent Framework**: LangChain
-- **Safety**: Guardrails AI
-- **Frontend**: React.js
-
-## Project Structure
-
-```
-medical-rag-qa/
-├── backend/
-│   ├── main.py                 # FastAPI application
-│   ├── config.py               # Configuration settings
-│   ├── models/                 # Data models
-│   ├── agents/                 # Agent controller
-│   ├── retrievers/             # Vector & KG retrievers
-│   ├── generators/             # LLM answer generation
-│   ├── safety/                 # Reflection & validation
-│   ├── utils/                  # Utilities
-│   └── evaluation/             # Metrics & evaluation
-├── data/                       # Datasets (MedQuAD, PubMed)
-├── knowledge_graph/            # KG data and scripts
-├── vector_store/               # Embeddings storage
-├── frontend/                   # React UI
-├── requirements.txt
-└── docker-compose.yml
-```
-
-## Quick Start
-
-### 1. Installation
+Run these commands from this directory:
 
 ```bash
-# Step 1: Install dependencies (run this FIRST)
-python install.py
-
-# If you get errors on Windows, try:
-python -m pip install -r requirements-minimal.txt
-
-# Step 2: Run setup for data preparation
-python scripts/setup.py
+cp .env.example .env       # optional; defaults already work
+make install               # creates .venv and runs npm ci for the frontend
+make setup                 # builds the BM25 index from bundled sample data
+make run                   # starts backend and frontend
 ```
 
-**🪟 Windows Users:** If you encounter build errors, see [WINDOWS_INSTALL.md](WINDOWS_INSTALL.md) for solutions.
+Open:
 
-### 2. Setup Data
+- Frontend: <http://localhost:5173>
+- Backend: <http://localhost:8000>
+- API documentation: <http://localhost:8000/docs>
+
+The frontend uses local chat state when Firebase is not configured. To enable
+Firestore chat history, copy `.env.frontend.example` to
+`frontend/.env.local` and set `VITE_FIREBASE_CONFIG` to a JSON Firebase
+configuration. Keep credentials and private service-account files out of git.
+
+## Manual run
+
+Use two terminals after `make install`:
 
 ```bash
-# Download datasets
-python scripts/download_data.py
+# terminal 1
+make run-backend
 
-# Build vector store
-python scripts/build_vector_store.py
-
-# Setup knowledge graph
-python scripts/build_knowledge_graph.py
+# terminal 2
+make run-frontend
 ```
 
-### 3. Run Application
+The backend has these primary endpoints:
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/api/health` | Component health |
+| POST | `/api/ask` | Answer a medical question |
+| POST | `/api/preprocess` | Inspect query processing |
+| GET | `/api/stats` | Retrieval statistics |
+
+Example:
 
 ```bash
-# Start backend
-uvicorn backend.main:app --reload --port 8000
+curl -s http://localhost:8000/api/health
 
-# Start frontend (in another terminal)
-cd frontend
-npm install
-npm start
+curl -s -X POST http://localhost:8000/api/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"What are the side effects of Metformin?","mode":"patient"}'
 ```
 
-## API Endpoints
+## Checks
 
-- `POST /api/ask` - Submit medical question
-- `GET /api/retrieve` - Retrieve relevant documents
-- `POST /api/generate` - Generate answer
-- `GET /api/health` - Health check
+There is one reproducible project check:
 
-## Usage Example
-
-```python
-import requests
-
-response = requests.post("http://localhost:8000/api/ask", json={
-    "question": "What are the side effects of Metformin?",
-    "mode": "patient"
-})
-
-print(response.json()["answer"])
-# Output: "Common side effects of Metformin include nausea, stomach upset..."
+```bash
+make test
 ```
 
-## Data Sources
+It runs the backend pytest suite and the production frontend build. It is
+offline after `make install` because it only uses the installed dependencies
+and checked-in sample data. The test suite uses `tests/`; older exploratory
+scripts in the repository are not part of the default check.
 
-- **MedQuAD**: Medical QA pairs from NIH, Mayo Clinic
-- **PubMed**: Biomedical literature abstracts
-- **UMLS**: Unified Medical Language System
-- **SNOMED CT**: Clinical terminology
+For a clean dependency installation, `requirements.lock` is the committed
+Python lockfile and `frontend/package-lock.json` is the npm lockfile.
 
-## Evaluation
+## Optional model integrations
 
-The system is evaluated on:
+The default runtime deliberately avoids network-backed model initialization.
+For the full model stack, install the pinned optional dependencies and set the
+appropriate environment variables:
 
-- **Accuracy**: BLEU, ROUGE scores
-- **Faithfulness**: Answer alignment with source documents
-- **Safety**: Hallucination detection and harmful advice filtering
-
-## Safety & Disclaimers
-
-⚠️ **This system is for educational and research purposes only.**
-- Not a replacement for professional medical advice
-- Always consult healthcare professionals for medical decisions
-- Answers should be verified with authoritative sources
-
-## Contributing
-
-Contributions welcome! Please read CONTRIBUTING.md for guidelines.
-
-## License
-
-MIT License - See LICENSE file for details
-
-## Citation
-
-If you use this project in your research, please cite:
-
-```bibtex
-@software{medical_rag_qa_2025,
-  title={Agentic RAG for Medical Question Answering},
-  author={Your Name},
-  year={2025}
-}
+```bash
+make install-ml
+# edit .env: LLM_BACKEND=ollama or LLM_BACKEND=huggingface
 ```
+
+The optional list is in `requirements-ml.txt`. Local model paths must be
+relative to this project (for example `./models/biobert-base-cased-v1.2`) or a
+portable path supplied through environment configuration.
+
+## Docker deployment
+
+The backend image installs the locked core dependencies and runs without
+external services. The frontend image is served by nginx and proxies `/api/`
+to the backend container.
+
+```bash
+```
+
+Open <http://localhost:3000> for the containerised frontend. The API is at
+
+```bash
+```
+
+Neo4j is available as an optional Compose profile for deployments that add
+their own graph configuration:
+
+```bash
+```
+
+The default backend remains configured for its local NetworkX graph.
+
+## Repository layout
+
+```text
+backend/                 FastAPI app, retrieval, generation, and safety code
+frontend/                React/Vite application
+data/                    Small checked-in demo corpus
+tests/                   Backend unit and API tests
+requirements.lock        Locked core Python dependencies
+requirements-ml.txt      Optional model/service dependencies
+Makefile                 Install, setup, test, run, and build commands
+Dockerfile               Reproducible backend image
+docker-compose.yml       Backend/frontend deployment
+```
+
+Generated vector stores, logs, virtual environments, model weights, and
+environment files are ignored. Use `.env.example` and

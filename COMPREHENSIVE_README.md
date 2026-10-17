@@ -1,4 +1,9 @@
-# 🩺 Medical RAG QA System - Complete Documentation
+# 🩺 Medical RAG QA System - Historical Documentation
+
+> Reproducible setup, testing, and deployment instructions are maintained in
+> [README.md](README.md). This document preserves the earlier detailed design
+> notes and may mention optional integrations that are not required by the
+> default offline runtime.
 
 **All-in-one comprehensive guide for the Agentic RAG Medical Question Answering System.**
 

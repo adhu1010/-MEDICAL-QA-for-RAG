@@ -74,7 +74,7 @@ class ProcessedQuery(BaseModel):
         values.setdefault("normalized_question", values.get("original_question", ""))
 
         values["entities"] = [
-            entity if isinstance(entity, dict) else {
+            entity if isinstance(entity, (dict, MedicalEntity)) else {
                 "text": str(entity),
                 "entity_type": "UNKNOWN",
                 "confidence": 0.0,
