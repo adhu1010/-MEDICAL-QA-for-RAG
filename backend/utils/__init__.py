@@ -10,6 +10,7 @@ from .helpers import (
     deduplicate_results,
     LoggerSetup
 )
+from .cache import TTLCache
 
 __all__ = [
     "clean_text",
@@ -20,5 +21,6 @@ __all__ = [
     "extract_medical_entities_simple",
     "split_into_chunks",
     "deduplicate_results",
-    "LoggerSetup"
+    "LoggerSetup",
+    "TTLCache"
 ]

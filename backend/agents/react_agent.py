@@ -31,23 +31,24 @@ class MedicalReActAgent:
     _instance = None
     _lock = threading.Lock()
 
-    def __new__(cls):
+    def __new__(cls, *args, **kwargs):
         with cls._lock:
             if cls._instance is None:
                 cls._instance = super(MedicalReActAgent, cls).__new__(cls)
                 cls._instance._initialized = False
             return cls._instance
 
-    def __init__(self):
+    def __init__(self, shared_generator: Optional[AnswerGenerator] = None):
         if self._initialized:
             return
             
         self.agent_controller = get_agent_controller()
         self.preprocessor = get_query_preprocessor()
         
-        # Initialize fallback generator explicitly as HuggingFace (BioGPT)
-        # This ensures we have a dedicated fallback even if main config is Ollama
-        self.fallback_generator = AnswerGenerator(model_type="huggingface")
+        # Reuse the application generator instead of loading a second model.
+        self.fallback_generator = shared_generator or AnswerGenerator(
+            model_type=settings.llm_backend
+        )
         
         self.enabled = False
         self.agent_executor = None
@@ -57,6 +58,12 @@ class MedicalReActAgent:
 
     def _init_agent(self):
         """Initialize the LangChain ReAct Agent"""
+        if settings.llm_backend != "ollama":
+            logger.info(
+                "LLM_BACKEND is not ollama; using the standard retrieval pipeline"
+            )
+            self.enabled = False
+            return
         if not LANGCHAIN_AVAILABLE:
             logger.info(
                 "LangChain is not installed; using the standard retrieval pipeline"
@@ -273,6 +280,7 @@ Thought:{agent_scratchpad}'''
         try:
             # 1. Retrieve Evidence (Standard Way)
             fused_evidence = self.agent_controller.execute(query)
+            self._last_fused_evidence = fused_evidence
             
             # 2. Add metadata about fallback
             if not hasattr(fused_evidence, 'metadata'):
@@ -301,6 +309,8 @@ Thought:{agent_scratchpad}'''
                 metadata={'error': str(e)}
             )
 
-def get_react_agent() -> MedicalReActAgent:
+def get_react_agent(
+    shared_generator: Optional[AnswerGenerator] = None,
+) -> MedicalReActAgent:
     """Get singleton instance of ReAct Agent"""
-    return MedicalReActAgent()
+    return MedicalReActAgent(shared_generator=shared_generator)

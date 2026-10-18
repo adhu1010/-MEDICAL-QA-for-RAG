@@ -96,3 +96,14 @@ def test_cors_headers(client):
     headers = response.headers
     assert "access-control-allow-origin" in headers
     assert headers["access-control-allow-origin"] == "*"
+
+
+def test_streaming_endpoint_returns_validated_completion(client):
+    response = client.post(
+        "/api/ask/stream",
+        json={"question": "What are the side effects of Metformin?", "mode": "patient"},
+    )
+
+    assert response.status_code == 200
+    assert "event: complete" in response.text
+    assert '"safety_validated":true' in response.text

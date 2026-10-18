@@ -8,7 +8,7 @@ from backend.config import Settings
 
 def test_settings_default_values():
     """Test that settings have correct default values"""
-    settings = Settings()
+    settings = Settings(_env_file=None)
 
     # Check default values
     assert settings.app_host == "0.0.0.0"
@@ -17,9 +17,11 @@ def test_settings_default_values():
     assert settings.log_level == "INFO"
     assert settings.log_file == settings.project_root / "logs/app.log"
     assert settings.vector_store_path == settings.project_root / "vector_store"
-    assert settings.top_k_vector == 5
-    assert settings.top_k_kg == 3
-    assert settings.similarity_threshold == 0.5
+    assert settings.top_k_vector == 3
+    assert settings.top_k_kg == 2
+    assert settings.similarity_threshold == 0.65
+    assert settings.llm_temperature == 0.0
+    assert settings.llm_max_tokens == 128
     assert settings.enable_safety_reflection is True
     assert settings.enable_content_filter is True
 
@@ -52,7 +54,7 @@ def test_settings_from_env():
 
 def test_settings_types():
     """Test that settings have correct types"""
-    settings = Settings()
+    settings = Settings(_env_file=None)
 
     assert isinstance(settings.app_host, str)
     assert isinstance(settings.app_port, int)

@@ -115,7 +115,7 @@ class FusedEvidence(BaseModel):
     combined_confidence: float
     fusion_method: str
     # Metadata about fusion process (e.g., fallback info)
-    metadata: Dict[str, Any] = {}
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class GeneratedAnswer(BaseModel):
@@ -125,14 +125,15 @@ class GeneratedAnswer(BaseModel):
     sources: List[str]
     reasoning: Optional[str] = None
     evidence_texts: Optional[List[str]] = None
-    metadata: Dict[str, Any] = {}
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class SafetyCheck(BaseModel):
     """Safety validation result"""
     is_safe: bool
-    issues: List[str] = []
-    suggestions: List[str] = []
+    issues: List[str] = Field(default_factory=list)
+    suggestions: List[str] = Field(default_factory=list)
+    claim_coverage: float = 1.0
 
 
 class MedicalAnswer(BaseModel):

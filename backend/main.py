@@ -1,20 +1,22 @@
 """
 Main FastAPI application for Medical RAG QA System
 """
-from backend.utils import LoggerSetup, format_sources
+from backend.utils import LoggerSetup, TTLCache, format_sources
 from backend.safety import get_safety_reflector
 from backend.generators import get_answer_generator
 from backend.agents import get_agent_controller, get_react_agent
 from backend.preprocessing import get_query_preprocessor
 from backend.models import (
     MedicalQuery, MedicalAnswer, HealthResponse,
-    ProcessedQuery, UserMode
+    ProcessedQuery, UserMode, FusedEvidence, SafetyCheck
 )
 from backend.config import settings
 from loguru import logger
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
+import json
 import os
 import sys
 import warnings
@@ -56,6 +58,10 @@ answer_generator = None
 safety_reflector = None
 react_agent = None
 _initialization_lock = threading.Lock()
+response_cache = TTLCache[MedicalAnswer](
+    max_size=settings.cache_max_entries,
+    ttl_seconds=settings.cache_ttl_seconds,
+)
 
 
 def initialize_all_components():
@@ -85,7 +91,7 @@ def initialize_all_components():
         logger.info("✅ Answer generator loaded")
 
         logger.info("🧠 Loading ReAct Agent (Meditron/LangChain)...")
-        initialized_react_agent = get_react_agent()
+        initialized_react_agent = get_react_agent(initialized_generator)
         logger.info("✅ ReAct Agent loaded")
 
         logger.info("🛡️  Loading safety reflector...")
@@ -111,6 +117,161 @@ def get_components():
         initialize_all_components()
 
     return query_preprocessor, agent_controller, answer_generator, safety_reflector, react_agent
+
+
+def _response_cache_key(query: MedicalQuery) -> str:
+    normalized = " ".join(query.question.lower().split())
+    return f"{query.mode.value}:{normalized}"
+
+
+def _abstention_is_safe(answer: str) -> bool:
+    return "don't have enough reliable evidence" in answer.lower()
+
+
+def _process_question(query: MedicalQuery) -> MedicalAnswer:
+    """Run the blocking RAG pipeline outside FastAPI's event loop."""
+    preprocessor, agent, generator, reflector, react_agent_instance = get_components()
+    processed_query = preprocessor.process_query(query)
+
+    final_mode = (
+        processed_query.detected_mode
+        if query.mode == UserMode.AUTO
+        else query.mode
+    )
+
+    fused_evidence: FusedEvidence | None = None
+    if getattr(react_agent_instance, "enabled", False):
+        generated_answer = react_agent_instance.run(processed_query, mode=final_mode)
+        fused_evidence = getattr(react_agent_instance, "_last_fused_evidence", None)
+    else:
+        # The standard path executes retrieval exactly once and reuses the
+        # shared generator. ReAct remains available only for explicit Ollama use.
+        fused_evidence = agent.execute(processed_query)
+        generated_answer = generator.generate(
+            processed_query,
+            fused_evidence,
+            mode=final_mode,
+        )
+
+    evidence_texts = (
+        [ev.content for ev in fused_evidence.evidences]
+        if fused_evidence is not None
+        else (generated_answer.evidence_texts or [])
+    )
+    query_entities = [entity.text for entity in processed_query.entities]
+    safety_check = reflector.validate(
+        generated_answer,
+        evidence_texts,
+        is_patient_mode=(final_mode == UserMode.PATIENT),
+        query_entities=query_entities,
+    )
+
+    if not safety_check.is_safe:
+        logger.warning(f"Safety issues detected: {safety_check.issues}")
+        if fused_evidence is not None:
+            regenerated = reflector.generate_safe_answer_without_citations(
+                processed_query,
+                fused_evidence,
+                final_mode,
+                generated_answer,
+            )
+            regenerated.evidence_texts = evidence_texts
+            regenerated.metadata.update(generated_answer.metadata)
+            regenerated.metadata["safety_regeneration"] = True
+            generated_answer = regenerated
+
+            safety_check = reflector.validate(
+                generated_answer,
+                evidence_texts,
+                is_patient_mode=(final_mode == UserMode.PATIENT),
+                query_entities=query_entities,
+            )
+
+        if not safety_check.is_safe:
+            generated_answer = reflector.apply_corrections(
+                generated_answer,
+                safety_check,
+            )
+            if _abstention_is_safe(generated_answer.answer):
+                safety_check = SafetyCheck(
+                    is_safe=True,
+                    issues=["Abstained because the answer was not fully supported"],
+                    suggestions=[],
+                    claim_coverage=0.0,
+                )
+            else:
+                safety_check = reflector.validate(
+                    generated_answer,
+                    evidence_texts,
+                    is_patient_mode=(final_mode == UserMode.PATIENT),
+                    query_entities=query_entities,
+                )
+
+    generated_metadata = generated_answer.metadata or {}
+    suggested_strategy = processed_query.suggested_strategy.value
+    if fused_evidence is not None:
+        retrieval_metadata = fused_evidence.metadata or {}
+        actual_strategy = retrieval_metadata.get(
+            "fallback_strategy",
+            suggested_strategy,
+        )
+        initial_strategy = retrieval_metadata.get(
+            "original_strategy",
+            suggested_strategy,
+        )
+    else:
+        actual_strategy = generated_metadata.get("retrieval_strategy", suggested_strategy)
+        initial_strategy = actual_strategy
+
+    if "." in str(initial_strategy):
+        initial_strategy = str(initial_strategy).split(".")[-1]
+
+    metadata = {
+        "retrieval_strategy": actual_strategy,
+        "initial_strategy": initial_strategy,
+        "entities_found": len(processed_query.entities),
+        "entities_list": query_entities,
+        "evidence_count": len(evidence_texts),
+        "query_type": processed_query.query_type.value,
+        "detected_mode": final_mode.value,
+        "user_provided_mode": query.mode.value,
+        "safety_issues": safety_check.issues if not safety_check.is_safe else [],
+        "claim_coverage": safety_check.claim_coverage,
+        "cache_hit": False,
+        **generated_metadata,
+    }
+    if fused_evidence is not None:
+        metadata["support_score"] = fused_evidence.metadata.get(
+            "support_score", fused_evidence.combined_confidence
+        )
+        for key in (
+            "fallback_applied",
+            "original_strategy",
+            "fallback_strategy",
+            "pre_fusion_confidence",
+            "retrieval_cache_hit",
+        ):
+            if key in fused_evidence.metadata:
+                metadata[key] = fused_evidence.metadata[key]
+
+    return MedicalAnswer(
+        question=query.question,
+        answer=generated_answer.answer,
+        mode=final_mode,
+        sources=generated_answer.sources,
+        confidence=generated_answer.confidence,
+        safety_validated=safety_check.is_safe,
+        metadata=metadata,
+    )
+
+
+async def _stream_answer(answer: MedicalAnswer):
+    """Stream an already validated answer in small SSE chunks."""
+    text = answer.answer
+    chunk_size = 96
+    for offset in range(0, len(text), chunk_size):
+        yield f"data: {json.dumps({'delta': text[offset:offset + chunk_size]})}\n\n"
+    yield f"event: complete\ndata: {answer.model_dump_json()}\n\n"
 
 
 @app.get("/", tags=["Root"])
@@ -157,109 +318,40 @@ async def ask_medical_question(query: MedicalQuery):
     6. Return formatted answer
     """
     try:
-        logger.info(
-            f"Received question: {query.question} (mode: {query.mode})")
+        logger.info(f"Received question: {query.question} (mode: {query.mode})")
+        cache_key = _response_cache_key(query)
+        if settings.enable_response_cache:
+            cached = response_cache.get(cache_key)
+            if cached is not None:
+                cached_response = cached.model_copy(deep=True)
+                cached_response.metadata["cache_hit"] = True
+                return cached_response
 
-        # Get components
-        preprocessor, agent, generator, reflector, react_agent = get_components()
-
-        # Step 1: Preprocess query (auto-detects user mode)
-        processed_query = preprocessor.process_query(query)
-        logger.info(
-            f"Query processed with {len(processed_query.entities)} entities")
-        logger.info(
-            f"Auto-detected mode: {processed_query.detected_mode} (user provided: {query.mode})")
-
-        # Use detected mode if user selected AUTO, otherwise use their preference
-        if query.mode == UserMode.AUTO:
-            final_mode = processed_query.detected_mode
-            logger.info(f"Using auto-detected mode: {final_mode}")
-        else:
-            final_mode = query.mode
-            logger.info(f"Using user-provided mode: {final_mode}")
-
-        # Step 2 & 3: ReAct Agent execution (Retrieve + Generate)
-        generated_answer = react_agent.run(processed_query, mode=final_mode)
-        logger.info(f"Answer generated via {generated_answer.metadata.get('agent_type', 'unknown')}")
-
-        # Step 4: Safety validation
-        evidence_texts = generated_answer.evidence_texts or []
-        safety_check = reflector.validate(
-            generated_answer,
-            evidence_texts,
-            is_patient_mode=(final_mode == UserMode.PATIENT)
-        )
-
-        # Apply corrections if needed
-        if not safety_check.is_safe:
-            logger.warning(f"Safety issues detected: {safety_check.issues}")
-            # Check if the issues are related to citations or sources
-            safety_issues = " ".join(safety_check.issues).lower()
-            if "citation" in safety_issues or "source" in safety_issues or "not found in evidence" in safety_issues:
-                # Generate a safe answer without citations
-                logger.info("Generating safe answer without citations")
-                try:
-                    # For safe answer generation, we might need a fallback mechanism if ReAct doesn't support "refining"
-                    # But safety reflector uses its own LLM call usually.
-                    # We pass 'fused_evidence' to generate_safe_answer_without_citations usually.
-                    # We need to construct a dummy FusedEvidence or update that method?
-                    # Let's check generate_safe_answer_without_citations signature.
-                    # It likely takes FusedEvidence.
-                    # If so, we are in trouble unless we reconstruct it.
-                    pass
-                except Exception as e:
-                    logger.error(f"Error generating safe answer: {e}")
-
-            # Fallback to applying corrections directly
-            generated_answer = reflector.apply_corrections(
-                generated_answer, safety_check)
-
-        # Step 5: Determine the actual retrieval strategy used
-        # If fallback was applied, show the final strategy, not the initial one
-        gen_meta = generated_answer.metadata or {}
-        if gen_meta.get('fallback_applied'):
-            actual_strategy = gen_meta.get('fallback_strategy', processed_query.suggested_strategy.value)
-            initial_strategy = gen_meta.get('original_strategy', processed_query.suggested_strategy.value)
-            # Clean up the strategy string (remove enum prefix if present)
-            if '.' in str(initial_strategy):
-                initial_strategy = str(initial_strategy).split('.')[-1]
-        else:
-            actual_strategy = processed_query.suggested_strategy.value
-            initial_strategy = actual_strategy
-
-        # Step 6: Format final answer
-        final_answer = MedicalAnswer(
-            question=query.question,
-            answer=generated_answer.answer,
-            mode=final_mode,  # Use auto-detected mode
-            sources=generated_answer.sources,
-            confidence=generated_answer.confidence,
-            safety_validated=safety_check.is_safe,
-            metadata={
-                "retrieval_strategy": actual_strategy,
-                "initial_strategy": initial_strategy,
-                "entities_found": len(processed_query.entities),
-                "entities_list": [e.text for e in processed_query.entities],
-                "evidence_count": len(evidence_texts),
-                "query_type": processed_query.query_type.value,
-                "detected_mode": final_mode.value,
-                "user_provided_mode": query.mode.value,
-                "safety_issues": safety_check.issues if not safety_check.is_safe else [],
-                # Include metadata from generation (which contains fallback info)
-                **generated_answer.metadata
-            }
-        )
-
-        logger.info(
-            f"Returning answer with confidence {final_answer.confidence:.2f}")
+        final_answer = await run_in_threadpool(_process_question, query)
+        if settings.enable_response_cache:
+            response_cache.set(cache_key, final_answer.model_copy(deep=True))
+        logger.info(f"Returning answer with confidence {final_answer.confidence:.2f}")
         return final_answer
-
     except Exception as e:
         logger.error(f"Error processing question: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error processing your question: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail=f"Error processing your question: {e}")
+
+
+@app.post("/api/ask/stream", tags=["Query"])
+async def stream_medical_question(query: MedicalQuery):
+    """Return a validated answer as Server-Sent Events.
+
+    Validation completes before the first chunk is emitted, so streaming does
+    not bypass the hallucination and safety gates.
+    """
+    if not settings.enable_streaming:
+        raise HTTPException(status_code=404, detail="Streaming is disabled")
+    answer = await ask_medical_question(query)
+    return StreamingResponse(
+        _stream_answer(answer),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/preprocess", response_model=ProcessedQuery, tags=["Query"])
@@ -270,7 +362,7 @@ async def preprocess_query(query: MedicalQuery):
     """
     try:
         preprocessor, _, _, _, _ = get_components()
-        processed = preprocessor.process_query(query)
+        processed = await run_in_threadpool(preprocessor.process_query, query)
         return processed
     except Exception as e:
         logger.error(f"Error preprocessing query: {e}")
@@ -286,7 +378,9 @@ async def get_statistics():
         _, agent, _, _, _ = get_components()
 
         # Get vector store stats
-        vector_stats = agent.vector_retriever.get_collection_stats()
+        vector_stats = await run_in_threadpool(
+            agent.vector_retriever.get_collection_stats
+        )
 
         return {
             "vector_store": vector_stats,

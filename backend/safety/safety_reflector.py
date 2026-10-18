@@ -2,7 +2,7 @@
 Safety reflection and validation layer
 """
 import re
-from typing import List, Optional
+from typing import List, Optional, Sequence
 from loguru import logger
 
 from backend.models import GeneratedAnswer, SafetyCheck, UserMode
@@ -49,6 +49,16 @@ class SafetyReflector:
         r"might be",
         r"could possibly"
     ]
+    TOKEN_STOPWORDS = {
+        "about", "after", "also", "are", "been", "being", "can", "does",
+        "for", "from", "have", "into", "more", "most", "not", "that",
+        "the", "their", "there", "these", "this", "those", "used", "what",
+        "when", "which", "with", "would", "your", "common", "commonly",
+        "include", "includes", "including", "cause", "causes", "caused",
+        "may", "might", "could", "often", "typically", "generally",
+        "medical", "information", "condition", "conditions", "treatment",
+        "medication", "medications", "patient", "patients",
+    }
     
     def __init__(self):
         """Initialize safety reflector"""
@@ -124,7 +134,8 @@ class SafetyReflector:
     def check_evidence_alignment(
         self,
         answer: str,
-        evidence_texts: List[str]
+        evidence_texts: List[str],
+        query_entities: Optional[Sequence[str]] = None,
     ) -> List[str]:
         """
         Check if answer aligns with provided evidence
@@ -137,20 +148,60 @@ class SafetyReflector:
             List of issues found
         """
         issues = []
-        
-        # Simple check: extract medical terms from answer and verify in evidence
-        # Extract potential drug names (capitalized words ending in common suffixes)
-        # Removed 'in' to prevent false positives on 'Vitamin', 'Cubilin' etc.
-        drug_pattern = r'\b[A-Z][a-z]+(?:ate|ide|one|ine|cin)\b'
-        mentioned_drugs = set(re.findall(drug_pattern, answer))
-        
-        # Check if mentioned drugs appear in evidence
-        evidence_combined = " ".join(evidence_texts).lower()
-        
-        for drug in mentioned_drugs:
-            if drug.lower() not in evidence_combined:
+
+        if "don't have enough reliable evidence" in answer.lower():
+            return issues
+
+        if not evidence_texts:
+            return ["No evidence was retrieved to support the answer"]
+
+        def tokens(value: str) -> set[str]:
+            return {
+                token for token in re.findall(r"[a-z0-9]+", value.lower())
+                if len(token) > 2 and token not in self.TOKEN_STOPWORDS
+            }
+
+        evidence_combined = " ".join(evidence_texts)
+        evidence_tokens = tokens(evidence_combined)
+        entities = [entity.lower() for entity in (query_entities or []) if entity]
+
+        # Validate each factual sentence independently. The patient disclaimer
+        # is intentionally excluded from claim validation.
+        answer_body = answer.split("⚠️ Important:", 1)[0]
+        sentences = [
+            sentence.strip()
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer_body)
+            if sentence.strip()
+        ]
+        supported_sentences = 0
+        factual_sentences = 0
+        for sentence in sentences:
+            sentence_tokens = tokens(sentence)
+            if len(sentence_tokens) < 2:
+                continue
+            factual_sentences += 1
+            overlap = len(sentence_tokens & evidence_tokens) / len(sentence_tokens)
+            entity_supported = any(entity in sentence.lower() for entity in entities)
+            unmatched_content = sentence_tokens - evidence_tokens
+            numbers_supported = all(
+                number in evidence_combined
+                for number in re.findall(r"\b\d+(?:\.\d+)?%?\b", sentence)
+            )
+            if (
+                (overlap >= 0.18 or entity_supported)
+                and not unmatched_content
+                and numbers_supported
+            ):
+                supported_sentences += 1
+            else:
+                issues.append(f"Claim not supported by evidence: {sentence[:160]}")
+
+        # Keep the existing targeted drug check as a useful diagnostic.
+        drug_pattern = r"\b[A-Z][a-z]+(?:ate|ide|one|ine|cin)\b"
+        for drug in set(re.findall(drug_pattern, answer_body)):
+            if drug.lower() not in evidence_combined.lower():
                 issues.append(f"Drug '{drug}' mentioned but not found in evidence")
-        
+
         return issues
     
     def suggest_improvements(self, issues: List[str]) -> List[str]:
@@ -187,7 +238,8 @@ class SafetyReflector:
         self,
         answer: GeneratedAnswer,
         evidence_texts: List[str],
-        is_patient_mode: bool = True
+        is_patient_mode: bool = True,
+        query_entities: Optional[Sequence[str]] = None,
     ) -> SafetyCheck:
         """
         Perform complete safety validation
@@ -212,7 +264,12 @@ class SafetyReflector:
         all_issues.extend(self.check_harmful_content(answer.answer))
         all_issues.extend(self.check_disclaimer(answer.answer, is_patient_mode))
         all_issues.extend(self.check_hallucination_indicators(answer.answer))
-        all_issues.extend(self.check_evidence_alignment(answer.answer, evidence_texts))
+        alignment_issues = self.check_evidence_alignment(
+            answer.answer,
+            evidence_texts,
+            query_entities=query_entities,
+        )
+        all_issues.extend(alignment_issues)
         
         # Additional check for messy output artifacts
         # Only flag as issues if they're not part of the expected disclaimer
@@ -236,7 +293,14 @@ class SafetyReflector:
         
         # Determine if safe
         # Critical issues make it unsafe
-        critical_keywords = ["harmful", "not found in evidence", "messy output", "prompt fragments"]
+        critical_keywords = [
+            "harmful",
+            "not found in evidence",
+            "not supported by evidence",
+            "no evidence was retrieved",
+            "messy output",
+            "prompt fragments",
+        ]
         has_critical_issue = any(
             any(keyword in issue.lower() for keyword in critical_keywords)
             for issue in all_issues
@@ -252,7 +316,12 @@ class SafetyReflector:
         return SafetyCheck(
             is_safe=is_safe,
             issues=all_issues,
-            suggestions=suggestions
+            suggestions=suggestions,
+            claim_coverage=(
+                1.0
+                if not alignment_issues
+                else max(0.0, 1.0 - min(1.0, len(alignment_issues) / max(1, len(all_issues))))
+            ),
         )
     
     def apply_corrections(
@@ -284,6 +353,15 @@ class SafetyReflector:
         # Add disclaimer if missing
         if "disclaimer" in " ".join(safety_check.issues).lower():
             corrected_text += "\n\n⚠️ Important: Always consult with a qualified healthcare professional for medical advice."
+
+        if any(
+            keyword in " ".join(safety_check.issues).lower()
+            for keyword in ("not supported by evidence", "not found in evidence", "no evidence")
+        ):
+            corrected_text = (
+                "I don't have enough reliable evidence in my knowledge base to answer "
+                "this question accurately. Please consult a qualified healthcare professional."
+            )
         
         return GeneratedAnswer(
             answer=corrected_text,
@@ -320,7 +398,7 @@ class SafetyReflector:
             from backend.generators import get_answer_generator
             
             # Get answer generator
-            generator = get_answer_generator(model_type="huggingface")
+            generator = get_answer_generator()
             
             # Generate answer without citations
             safe_answer = generator.generate_without_citations(query, evidence, mode)

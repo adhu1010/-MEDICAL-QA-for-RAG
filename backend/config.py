@@ -51,9 +51,9 @@ class Settings(BaseSettings):
     embedding_model: str = Field(
         "./models/biobert-base-cased-v1.2", validation_alias="EMBEDDING_MODEL")
 
-    # LLM Backend Selection: "ollama" or "huggingface"
-    # Use Ollama by default
-    llm_backend: str = Field("ollama", validation_alias="LLM_BACKEND")
+    # LLM Backend Selection: "fallback", "ollama", "huggingface", or "openai"
+    # The deterministic fallback is the zero-setup default.
+    llm_backend: str = Field("fallback", validation_alias="LLM_BACKEND")
 
     # Ollama Configuration (for Meditron and other models)
     ollama_base_url: str = Field(
@@ -64,19 +64,28 @@ class Settings(BaseSettings):
     # HuggingFace Configuration (BioGPT fallback)
     llm_model: str = Field("microsoft/BioGPT-Large",
                            validation_alias="LLM_MODEL")  # BioGPT fallback
-    llm_temperature: float = Field(0.3, validation_alias="LLM_TEMPERATURE")
-    llm_max_tokens: int = Field(512, validation_alias="LLM_MAX_TOKENS")
+    llm_temperature: float = Field(0.0, validation_alias="LLM_TEMPERATURE")
+    llm_max_tokens: int = Field(128, validation_alias="LLM_MAX_TOKENS")
 
     # Offline settings
     transformers_offline: bool = Field(False, validation_alias="TRANSFORMERS_OFFLINE")
 
     # Retrieval Settings
-    top_k_vector: int = Field(5, validation_alias="TOP_K_VECTOR")
+    top_k_vector: int = Field(3, validation_alias="TOP_K_VECTOR")
 
     # Preprocessing
     enable_umls_linker: bool = Field(False, validation_alias="ENABLE_UMLS_LINKER")
-    top_k_kg: int = Field(3, validation_alias="TOP_K_KG")
-    similarity_threshold: float = Field(0.5, validation_alias="SIMILARITY_THRESHOLD")
+    top_k_kg: int = Field(2, validation_alias="TOP_K_KG")
+    similarity_threshold: float = Field(0.65, validation_alias="SIMILARITY_THRESHOLD")
+
+    # Response and retrieval performance
+    answer_min_support_score: float = Field(
+        0.55, validation_alias="ANSWER_MIN_SUPPORT_SCORE")
+    retrieval_workers: int = Field(3, validation_alias="RETRIEVAL_WORKERS")
+    enable_response_cache: bool = Field(True, validation_alias="ENABLE_RESPONSE_CACHE")
+    cache_ttl_seconds: int = Field(300, validation_alias="CACHE_TTL_SECONDS")
+    cache_max_entries: int = Field(256, validation_alias="CACHE_MAX_ENTRIES")
+    enable_streaming: bool = Field(True, validation_alias="ENABLE_STREAMING")
 
     # Safety Settings
     enable_safety_reflection: bool = Field(

@@ -1,7 +1,8 @@
-"""
-Agent controller - Decision-making layer for retrieval strategy
-"""
-from typing import List
+"""Agent controller for capability-aware, evidence-focused retrieval."""
+
+from concurrent.futures import ThreadPoolExecutor
+import re
+from typing import Callable, Dict, List, Optional, Set
 from loguru import logger
 
 from backend.models import (
@@ -10,7 +11,7 @@ from backend.models import (
 )
 from backend.config import agent_config, settings
 from backend.retrievers import get_vector_retriever, get_kg_retriever, get_sparse_retriever
-from backend.utils import calculate_weighted_confidence
+from backend.utils import TTLCache, calculate_weighted_confidence
 
 
 class AgentController:
@@ -23,8 +24,27 @@ class AgentController:
         self.vector_retriever = get_vector_retriever()
         self.kg_retriever = get_kg_retriever()
         self.sparse_retriever = get_sparse_retriever()
+        self._retrieval_cache = TTLCache[FusedEvidence](
+            max_size=settings.cache_max_entries,
+            ttl_seconds=settings.cache_ttl_seconds,
+        )
         logger.info(
             "Agent controller initialized with dense, sparse, and KG retrievers")
+
+    @property
+    def vector_available(self) -> bool:
+        return getattr(self.vector_retriever, "collection", None) is not None
+
+    @property
+    def sparse_available(self) -> bool:
+        return getattr(self.sparse_retriever, "bm25", None) is not None
+
+    @property
+    def kg_available(self) -> bool:
+        return bool(
+            getattr(self.kg_retriever, "graph", None) is not None
+            or getattr(self.kg_retriever, "neo4j_driver", None) is not None
+        )
 
     def decide_strategy(self, query: ProcessedQuery) -> RetrievalStrategy:
         """
@@ -36,11 +56,67 @@ class AgentController:
         Returns:
             RetrievalStrategy
         """
-        # Use suggested strategy from preprocessing as baseline
-        strategy = query.suggested_strategy
+        # Use the query type as a baseline, then remove unavailable retrievers.
+        # This prevents a dense-only attempt followed by an unnecessary hybrid
+        # retry when the optional embedding stack is not installed.
+        if query.query_type.value == "definition" and query.entities and self.kg_available:
+            strategy = RetrievalStrategy.KG_ONLY
+        elif query.query_type.value == "complex":
+            if self.kg_available and self.sparse_available:
+                strategy = RetrievalStrategy.FULL_HYBRID
+            elif self.vector_available and self.sparse_available:
+                strategy = RetrievalStrategy.DENSE_SPARSE
+            elif self.vector_available and self.kg_available:
+                strategy = RetrievalStrategy.HYBRID
+            elif self.sparse_available:
+                strategy = RetrievalStrategy.SPARSE_ONLY
+            elif self.kg_available:
+                strategy = RetrievalStrategy.KG_ONLY
+            else:
+                strategy = RetrievalStrategy.VECTOR_ONLY
+        elif len(query.entities) >= 2 and self.kg_available and self.vector_available:
+            strategy = RetrievalStrategy.HYBRID
+        elif self.vector_available:
+            strategy = RetrievalStrategy.VECTOR_ONLY
+        elif self.sparse_available:
+            strategy = RetrievalStrategy.SPARSE_ONLY
+        elif self.kg_available:
+            strategy = RetrievalStrategy.KG_ONLY
+        else:
+            strategy = query.suggested_strategy
 
         logger.info(f"Agent decided on strategy: {strategy}")
         return strategy
+
+    def _retrieve_parallel(
+        self,
+        query: ProcessedQuery,
+        retrievers: Dict[str, Callable[[ProcessedQuery], List[RetrievedEvidence]]],
+    ) -> List[RetrievedEvidence]:
+        """Run independent retrievers concurrently and preserve source order."""
+        if not retrievers:
+            return []
+        if len(retrievers) == 1:
+            return next(iter(retrievers.values()))(query)
+
+        results: Dict[str, List[RetrievedEvidence]] = {}
+        workers = max(1, min(settings.retrieval_workers, len(retrievers)))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                name: executor.submit(retrieve, query)
+                for name, retrieve in retrievers.items()
+            }
+            for name, future in futures.items():
+                try:
+                    results[name] = future.result()
+                except Exception as exc:
+                    logger.warning(f"{name} retrieval failed: {exc}")
+                    results[name] = []
+
+        evidences: List[RetrievedEvidence] = []
+        for name in retrievers:
+            evidences.extend(results.get(name, []))
+        return evidences
 
     def _reciprocal_rank_fusion(
         self,
@@ -147,28 +223,53 @@ class AgentController:
         elif strategy == RetrievalStrategy.DENSE_SPARSE:
             # Dense + Sparse hybrid
             logger.info("Executing dense+sparse hybrid retrieval")
-            vector_evidences = self.vector_retriever.retrieve(query)
-            sparse_evidences = self.sparse_retriever.retrieve(query)
-            evidences = vector_evidences + sparse_evidences
+            evidences = self._retrieve_parallel(
+                query,
+                {
+                    **({"vector": self.vector_retriever.retrieve} if self.vector_available else {}),
+                    **({"sparse": self.sparse_retriever.retrieve} if self.sparse_available else {}),
+                },
+            )
 
         elif strategy == RetrievalStrategy.HYBRID:
             # Legacy: KG + Dense vector
             logger.info("Executing hybrid retrieval (KG + dense)")
-            kg_evidences = self.kg_retriever.retrieve(query)
-            vector_evidences = self.vector_retriever.retrieve(query)
-            evidences = kg_evidences + vector_evidences
+            evidences = self._retrieve_parallel(
+                query,
+                {
+                    **({"kg": self.kg_retriever.retrieve} if self.kg_available else {}),
+                    **({"vector": self.vector_retriever.retrieve} if self.vector_available else {}),
+                },
+            )
 
         elif strategy == RetrievalStrategy.FULL_HYBRID:
             # All three: KG + Dense + Sparse
             logger.info(
                 "Executing full hybrid retrieval (KG + dense + sparse)")
-            kg_evidences = self.kg_retriever.retrieve(query)
-            vector_evidences = self.vector_retriever.retrieve(query)
-            sparse_evidences = self.sparse_retriever.retrieve(query)
-            evidences = kg_evidences + vector_evidences + sparse_evidences
+            evidences = self._retrieve_parallel(
+                query,
+                {
+                    **({"kg": self.kg_retriever.retrieve} if self.kg_available else {}),
+                    **({"vector": self.vector_retriever.retrieve} if self.vector_available else {}),
+                    **({"sparse": self.sparse_retriever.retrieve} if self.sparse_available else {}),
+                },
+            )
 
         logger.info(f"Retrieved {len(evidences)} total evidences")
         return evidences
+
+    @staticmethod
+    def _deduplicate_evidences(
+        evidences: List[RetrievedEvidence],
+    ) -> List[RetrievedEvidence]:
+        """Remove duplicate content while retaining the strongest evidence."""
+        by_content: Dict[str, RetrievedEvidence] = {}
+        for evidence in evidences:
+            key = re.sub(r"\s+", " ", evidence.content.strip().lower())
+            previous = by_content.get(key)
+            if previous is None or evidence.confidence > previous.confidence:
+                by_content[key] = evidence
+        return list(by_content.values())
 
     def fuse_evidence(
         self,
@@ -272,16 +373,75 @@ class AgentController:
         else:
             combined_confidence = 0.0
 
+        support_score = self._calculate_support_score(evidences, query)
+        combined_confidence = min(combined_confidence, support_score)
+
         logger.info(
             f"Fused evidence: {len(kg_evidences)} KG + {len(vector_evidences)} dense + "
-            f"{len(sparse_evidences)} sparse, combined confidence: {combined_confidence:.2f}"
+            f"{len(sparse_evidences)} sparse, combined confidence: {combined_confidence:.2f}, "
+            f"support score: {support_score:.2f}"
         )
 
         return FusedEvidence(
             evidences=evidences,
             combined_confidence=combined_confidence,
-            fusion_method=fusion_method
+            fusion_method=fusion_method,
+            metadata={"support_score": round(support_score, 4)},
         )
+
+    def _calculate_support_score(
+        self,
+        evidences: List[RetrievedEvidence],
+        query: ProcessedQuery,
+    ) -> float:
+        """Estimate factual support separately from raw retrieval confidence."""
+        if not evidences:
+            return 0.0
+
+        top_evidences = evidences[:3]
+        top_confidence = max(evidence.confidence for evidence in top_evidences)
+        content = " ".join(evidence.content.lower() for evidence in top_evidences)
+        entities = [entity.text.lower() for entity in query.entities if len(entity.text) > 2]
+        entity_coverage = (
+            sum(entity in content for entity in entities) / len(entities)
+            if entities else 0.5
+        )
+        query_tokens = {
+            token for token in re.findall(r"[a-z0-9]+", query.normalized_question.lower())
+            if len(token) > 2
+        }
+        content_tokens = set(re.findall(r"[a-z0-9]+", content))
+        lexical_overlap = (
+            len(query_tokens & content_tokens) / len(query_tokens)
+            if query_tokens else 0.0
+        )
+        source_count = len({e.source_type for e in top_evidences})
+        source_agreement = min(1.0, source_count / 2.0)
+
+        return min(
+            1.0,
+            0.45 * top_confidence
+            + 0.25 * entity_coverage
+            + 0.20 * lexical_overlap
+            + 0.10 * source_agreement,
+        )
+
+    def _fallback_strategy(
+        self,
+        strategy: RetrievalStrategy,
+        query: ProcessedQuery,
+    ) -> Optional[RetrievalStrategy]:
+        """Return only a fallback that adds an available source."""
+        if strategy == RetrievalStrategy.VECTOR_ONLY and self.sparse_available:
+            return RetrievalStrategy.SPARSE_ONLY
+        if strategy == RetrievalStrategy.KG_ONLY and self.sparse_available:
+            return RetrievalStrategy.SPARSE_ONLY
+        if strategy == RetrievalStrategy.SPARSE_ONLY and self.kg_available and query.entities:
+            return RetrievalStrategy.KG_ONLY
+        if strategy in {RetrievalStrategy.HYBRID, RetrievalStrategy.DENSE_SPARSE}:
+            if self.kg_available and self.sparse_available:
+                return RetrievalStrategy.FULL_HYBRID
+        return None
 
     def execute(self, query: ProcessedQuery) -> FusedEvidence:
         """
@@ -300,6 +460,12 @@ class AgentController:
 
         # Step 1: Decide strategy
         strategy = self.decide_strategy(query)
+        cache_key = f"{query.normalized_question.lower()}::{strategy.value}"
+        cached = self._retrieval_cache.get(cache_key)
+        if cached is not None:
+            cached_copy = cached.model_copy(deep=True)
+            cached_copy.metadata["retrieval_cache_hit"] = True
+            return cached_copy
         original_strategy = strategy
 
         # Step 2: Retrieve with chosen strategy
@@ -325,15 +491,15 @@ class AgentController:
                     f"Original strategy: {original_strategy}"
                 )
 
-                # Only retry if not already using FULL_HYBRID
-                if strategy != RetrievalStrategy.FULL_HYBRID:
+                fallback_strategy = self._fallback_strategy(strategy, query)
+                if fallback_strategy is not None:
                     logger.info(
                         "Applying intelligent fallback: Retrying with FULL_HYBRID strategy")
 
                     # Retrieve with FULL_HYBRID and combine with initial evidences
-                    hybrid_evidences = self.retrieve_with_strategy(
-                        query, RetrievalStrategy.FULL_HYBRID)
-                    combined_evidences = evidences + hybrid_evidences
+                    hybrid_evidences = self.retrieve_with_strategy(query, fallback_strategy)
+                    combined_evidences = self._deduplicate_evidences(
+                        evidences + hybrid_evidences)
                     fused = self.fuse_evidence(combined_evidences, query)
 
                     logger.info(
@@ -347,14 +513,11 @@ class AgentController:
                     fused.metadata['fallback_applied'] = True
                     fused.metadata['original_strategy'] = str(
                         original_strategy)
-                    fused.metadata['fallback_strategy'] = 'full_hybrid'
+                    fused.metadata['fallback_strategy'] = fallback_strategy.value
                     fused.metadata['pre_fusion_confidence'] = round(
                         pre_fusion_confidence, 2)
                 else:
-                    logger.warning(
-                        f"Already using FULL_HYBRID strategy. Cannot fallback further. "
-                        f"Confidence: {fused.combined_confidence:.2f}"
-                    )
+                    logger.warning("No additional available retriever for fallback")
             else:
                 logger.info(
                     f"Confidence acceptable: {fused.combined_confidence:.2f} >= {confidence_threshold:.2f}"
@@ -367,6 +530,11 @@ class AgentController:
             fused.evidences = self._rerank_by_entity_relevance(
                 fused.evidences, query
             )
+
+        fused.metadata["support_score"] = round(
+            self._calculate_support_score(fused.evidences, query), 4
+        )
+        self._retrieval_cache.set(cache_key, fused.model_copy(deep=True))
 
         logger.info(
             f"Agent execution complete with {len(fused.evidences)} evidences")

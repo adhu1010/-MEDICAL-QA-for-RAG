@@ -73,6 +73,48 @@ class APIClient {
   }
 
   /**
+   * Ask a question through the validated Server-Sent Events endpoint.
+   * The server validates the complete answer before emitting chunks.
+   */
+  async askQuestionStream(question, mode = 'auto', onChunk = () => {}) {
+    const response = await fetch(`${this.baseURL}/api/ask/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question, mode: mode.toLowerCase() }),
+    });
+
+    if (!response.ok || !response.body) {
+      const error = await response.json().catch(() => ({ detail: response.statusText }));
+      throw new Error(error.detail || `HTTP ${response.status}`);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let completeResponse = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const events = buffer.split('\n\n');
+      buffer = events.pop() || '';
+
+      for (const event of events) {
+        const dataLine = event.split('\n').find((line) => line.startsWith('data: '));
+        if (!dataLine) continue;
+        const payload = JSON.parse(dataLine.slice(6));
+        if (payload.delta) onChunk(payload.delta);
+        if (event.startsWith('event: complete')) completeResponse = payload;
+      }
+
+      if (done) break;
+    }
+
+    if (!completeResponse) throw new Error('Streaming response ended without a complete answer');
+    return completeResponse;
+  }
+
+  /**
    * Preprocess a query
    * @param {string} question - Medical question
    * @returns {Promise} Processed query with entities

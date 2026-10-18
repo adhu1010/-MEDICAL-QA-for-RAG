@@ -1,6 +1,6 @@
-"""
-Answer generation using LLMs (Ollama/Meditron, BioGPT, FLAN-T5, or OpenAI)
-"""
+"""Answer generation with deterministic, evidence-first fallbacks."""
+
+import re
 from typing import Optional, List
 from loguru import logger
 
@@ -297,10 +297,10 @@ Provide a detailed, comprehensive answer. First answer the question, then explai
                 model=settings.ollama_model,
                 prompt=full_prompt,
                 options={
-                    'temperature': 0.7,
-                    'num_predict': 400,  # Increased to allow full detailed explanations
+                    'temperature': settings.llm_temperature,
+                    'num_predict': settings.llm_max_tokens,
                     'num_ctx': 2048,     # Limit context window
-                    'top_p': 0.9,
+                    'top_p': 0.8,
                     'top_k': 40,
                     'repeat_penalty': 1.1
                 },
@@ -438,10 +438,9 @@ Provide a detailed, comprehensive answer. First answer the question, then explai
 
             # Build generation kwargs - CRITICAL for BioGPT
             gen_kwargs = {
-                'max_new_tokens': 100,  # Generate 60-100 tokens (~40-70 words)
-                'min_new_tokens': 30,   # Force minimum generation
-                'do_sample': True,
-                'temperature': 0.3,     # LOW temp = less creativity = LESS HALLUCINATION
+                'max_new_tokens': min(settings.llm_max_tokens, 128),
+                'min_new_tokens': 8,
+                'do_sample': settings.llm_temperature > 0,
                 'top_p': 0.85,          # More focused sampling
                 'top_k': 40,            # Reduced from 50
                 'repetition_penalty': 1.3,  # Increased from 1.2 - stronger penalty
@@ -454,6 +453,8 @@ Provide a detailed, comprehensive answer. First answer the question, then explai
                 gen_kwargs['eos_token_id'] = eos_id
             if pad_id is not None:
                 gen_kwargs['pad_token_id'] = pad_id
+            if settings.llm_temperature > 0:
+                gen_kwargs['temperature'] = settings.llm_temperature
 
             # Use model-appropriate generation parameters
             if "flan" in settings.llm_model.lower() or "t5" in settings.llm_model.lower():
@@ -524,48 +525,155 @@ Provide a detailed, comprehensive answer. First answer the question, then explai
 
         # If we have evidence, extract and format it
         if evidence_texts and len(evidence_texts) > 0:
-            # Combine evidence into a coherent answer
-            answer_parts = []
-
-            for i, evidence in enumerate(evidence_texts[:3], 1):
-                # Clean up the evidence text
-                text = evidence.strip()
-
-                # Extract just the answer from common Q&A formats.
-                if "Answer:" in text:
-                    text = text.split("Answer:", 1)[1].strip()
-                elif "A:" in text:
-                    text = text.split("A:", 1)[1].strip()
-
-                # Add to answer
-                answer_parts.append(text)
-
-            # Combine all evidence
-            combined_answer = ' '.join(answer_parts)
-
-            # Remove duplicate sentences (simple deduplication)
-            sentences = combined_answer.split('. ')
-            unique_sentences = []
-            seen = set()
-            for sentence in sentences:
-                sentence_lower = sentence.lower().strip()
-                if sentence_lower and sentence_lower not in seen:
-                    unique_sentences.append(sentence)
-                    seen.add(sentence_lower)
-
-            answer = '. '.join(unique_sentences)
-            if not answer.endswith('.'):
-                answer += '.'
-
-            # Limit to 30-40 words for consistency
-            words = answer.split()
-            if len(words) > 40:
-                answer = " ".join(words[:40]).rstrip(".,;:!?")
-
-            return answer
+            text = self._clean_evidence_text(evidence_texts[0])
+            sentences = self._split_sentences(text)
+            answer = " ".join(sentences[:2]).strip()
+            return answer[:600].rstrip(" ,;:")
         else:
             # No evidence available
             return "I apologize, but I don't have enough medical evidence in my knowledge base to answer this question accurately. Please consult with a qualified healthcare professional for accurate medical information."
+
+    @staticmethod
+    def _clean_evidence_text(text: str) -> str:
+        """Remove dataset prompt wrappers before using evidence in an answer."""
+        cleaned = text.strip()
+        if "Answer:" in cleaned:
+            cleaned = cleaned.split("Answer:", 1)[1].strip()
+        elif "A:" in cleaned:
+            cleaned = cleaned.split("A:", 1)[1].strip()
+        if cleaned.startswith("Question:"):
+            parts = cleaned.split("\n", 1)
+            cleaned = parts[1].strip() if len(parts) == 2 else ""
+        return " ".join(cleaned.split())
+
+    @staticmethod
+    def _split_sentences(text: str) -> List[str]:
+        return [
+            sentence.strip()
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", text)
+            if sentence.strip()
+        ]
+
+    @staticmethod
+    def _token_set(text: str) -> set[str]:
+        stopwords = {
+            "about", "after", "also", "are", "been", "being", "can", "does",
+            "for", "from", "have", "into", "more", "most", "not", "that",
+            "the", "their", "there", "these", "this", "those", "used", "what",
+            "when", "which", "with", "would", "your",
+        }
+        return {
+            token for token in re.findall(r"[a-z0-9]+", text.lower())
+            if len(token) > 2 and token not in stopwords
+        }
+
+    def _source_labels(self, evidence: FusedEvidence) -> List[str]:
+        """Return deduplicated, user-facing source labels."""
+        sources: List[str] = []
+        seen_sources = set()
+        for ev in evidence.evidences[:5]:
+            source_name = ev.metadata.get("source", "").lower()
+            if source_name == "medquad":
+                label = f"MedQuAD - {ev.metadata.get('category', 'General')}"
+                focus = ev.metadata.get("focus", "")
+                if focus:
+                    label += f" ({focus})"
+            elif source_name == "pubmed":
+                pmid = ev.metadata.get("pmid", "")
+                label = f"PubMed (PMID: {pmid})" if pmid else "PubMed"
+            elif source_name == "knowledge_graph":
+                category = ev.metadata.get("category", "")
+                label = f"Knowledge Graph - {category}" if category else "Knowledge Graph"
+            elif source_name == "bm25_index":
+                category = ev.metadata.get("category", "")
+                label = f"BM25 Index - {category}" if category else "BM25 Sparse Index"
+            elif source_name == "vector_db":
+                label = "Vector Database"
+            else:
+                label = f"{ev.source_type.upper()} Retriever"
+            if label not in seen_sources:
+                sources.append(label)
+                seen_sources.add(label)
+        return sources
+
+    def _abstention(self, evidence: FusedEvidence, reason: str) -> GeneratedAnswer:
+        return GeneratedAnswer(
+            answer=(
+                "I don't have enough reliable evidence in my knowledge base to answer "
+                "this question accurately. Please consult a qualified healthcare professional."
+            ),
+            confidence=0.0,
+            sources=self._source_labels(evidence),
+            reasoning=reason,
+            evidence_texts=[ev.content for ev in evidence.evidences],
+            metadata={"answer_mode": "abstention"},
+        )
+
+    def _generate_extractive(
+        self,
+        query: ProcessedQuery,
+        evidence: FusedEvidence,
+        mode: UserMode,
+    ) -> GeneratedAnswer:
+        """Select supported sentences instead of asking a model to invent prose."""
+        support_score = float(
+            evidence.metadata.get("support_score", evidence.combined_confidence)
+        )
+        if not evidence.evidences or support_score < settings.answer_min_support_score:
+            return self._abstention(
+                evidence,
+                f"Evidence support score {support_score:.2f} is below the configured threshold",
+            )
+
+        query_tokens = self._token_set(query.normalized_question)
+        entities = [entity.text.lower() for entity in query.entities]
+        candidates = []
+        for evidence_index, ev in enumerate(evidence.evidences[:5]):
+            cleaned = self._clean_evidence_text(ev.content)
+            for sentence_index, sentence in enumerate(self._split_sentences(cleaned)):
+                sentence_tokens = self._token_set(sentence)
+                if len(sentence_tokens) < 3:
+                    continue
+                overlap = len(query_tokens & sentence_tokens) / max(1, len(query_tokens))
+                entity_match = sum(entity in sentence.lower() for entity in entities)
+                score = ev.confidence + (0.35 * overlap) + (0.25 * min(1, entity_match))
+                candidates.append((score, evidence_index, sentence_index, sentence))
+
+        if not candidates:
+            return self._abstention(evidence, "No answer sentence could be extracted from evidence")
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best_score = candidates[0][0]
+        selected = []
+        seen = set()
+        for score, evidence_index, sentence_index, sentence in candidates:
+            normalized = sentence.lower()
+            if normalized in seen or score < best_score * 0.65:
+                continue
+            selected.append((evidence_index, sentence_index, sentence))
+            seen.add(normalized)
+            if len(selected) >= (3 if mode == UserMode.DOCTOR else 2):
+                break
+
+        selected.sort(key=lambda item: (item[0], item[1]))
+        answer_text = " ".join(item[2] for item in selected).strip()
+        if not answer_text:
+            return self._abstention(evidence, "Selected evidence contained no usable answer")
+
+        if mode == UserMode.PATIENT:
+            answer_text += (
+                "\n\n⚠️ Important: This information is for educational purposes only. "
+                "Always consult with a qualified healthcare professional before making any medical decisions."
+            )
+
+        return GeneratedAnswer(
+            answer=answer_text,
+            confidence=min(evidence.combined_confidence, support_score),
+            sources=self._source_labels(evidence),
+            reasoning=f"Selected {len(selected)} evidence-supported sentences",
+            evidence_texts=[ev.content for ev in evidence.evidences],
+            metadata={"answer_mode": "extractive"},
+        )
 
     def _create_prompt_without_citations(
         self,
@@ -677,9 +785,11 @@ Answer:"""
 
             # Build generation kwargs
             gen_kwargs = {
-                'temperature': settings.llm_temperature,
                 'top_p': 0.9,
+                'do_sample': settings.llm_temperature > 0,
             }
+            if settings.llm_temperature > 0:
+                gen_kwargs['temperature'] = settings.llm_temperature
             eos_id = getattr(self.tokenizer, 'eos_token_id', None)
             if eos_id is not None:
                 gen_kwargs['eos_token_id'] = eos_id
@@ -688,7 +798,7 @@ Answer:"""
             if "flan" in settings.llm_model.lower() or "t5" in settings.llm_model.lower():
                 gen_kwargs.update({
                     'max_length': settings.llm_max_tokens,
-                    'do_sample': True
+                    'do_sample': settings.llm_temperature > 0,
                 })
                 outputs = self.model.generate(  # type: ignore
                     **inputs,
@@ -696,8 +806,8 @@ Answer:"""
                 )
             else:
                 gen_kwargs.update({
-                    'max_new_tokens': settings.llm_max_tokens,
-                    'do_sample': True
+                    'max_new_tokens': min(settings.llm_max_tokens, 128),
+                    'do_sample': settings.llm_temperature > 0,
                 })
                 outputs = self.model.generate(  # type: ignore
                     **inputs,
@@ -769,19 +879,21 @@ Answer:"""
         """
         logger.info(f"Generating answer in {mode} mode")
 
-        # CRITICAL: Enforce minimum confidence threshold to prevent hallucination
-        MIN_CONFIDENCE = 0.25  # 25% minimum confidence required
-        if evidence.combined_confidence < MIN_CONFIDENCE:
+        support_score = float(
+            evidence.metadata.get("support_score", evidence.combined_confidence)
+        )
+        if evidence.combined_confidence <= 0 or support_score < settings.answer_min_support_score:
             logger.warning(
-                f"Evidence confidence too low ({evidence.combined_confidence:.2f} < {MIN_CONFIDENCE}). "
+                f"Evidence support too low ({support_score:.2f} < "
+                f"{settings.answer_min_support_score:.2f}). "
                 "Refusing to generate potentially hallucinated answer."
             )
-            return GeneratedAnswer(
-                answer="I don't have enough reliable information in my medical knowledge base to answer this question accurately. For accurate medical information about this topic, please consult with a qualified healthcare professional.",
-                confidence=0.0,
-                sources=[],
-                reasoning=f"Insufficient evidence confidence: {evidence.combined_confidence:.2f} < {MIN_CONFIDENCE}"
-            )
+            return self._abstention(evidence, f"Insufficient evidence support: {support_score:.2f}")
+
+        simple_query = query.query_type.value != "complex" and len(query.entities) <= 1
+        no_model_available = self.model is None and self.ollama_client is None
+        if self.model_type == "fallback" or simple_query or no_model_available:
+            return self._generate_extractive(query, evidence, mode)
 
         # Create prompt
         prompt = self._create_prompt(query, evidence, mode)
@@ -800,15 +912,15 @@ Answer:"""
         else:
             # Use HuggingFace (BioGPT) or fallback
             logger.info(
-                "Generating answer with HuggingFace model (BioGPT) constrained to 30-40 words")
+                "Generating answer with the configured model using a short grounded prompt")
             answer_text = self._generate_with_huggingface(
-                prompt + "\n\nConstraints: Provide a detailed medical answer in 30-40 words.",
+                prompt + "\n\nConstraints: Use only the evidence above and answer in 25-60 words.",
                 evidence_texts=evidence_texts
             )
-            # Enforce 30-40 word limit only for BioGPT (to prevent hallucination)
+            # Keep generative answers bounded to reduce latency and speculation.
             words = answer_text.split()
-            if len(words) > 40:
-                answer_text = " ".join(words[:40]).rstrip(".,;:!?")
+            if len(words) > 60:
+                answer_text = " ".join(words[:60]).rstrip(".,;:!?")
 
         # Add safety disclaimer for patient mode
         if mode == UserMode.PATIENT:
@@ -863,11 +975,13 @@ Answer:"""
                 sources.append(source_label)
                 seen_sources.add(source_label)
 
+        sources = self._source_labels(evidence)
         generated = GeneratedAnswer(
             answer=answer_text,
             confidence=evidence.combined_confidence,
             sources=sources,
-            reasoning=f"Used {len(evidence.evidences)} evidence sources with {evidence.fusion_method}"
+            reasoning=f"Used {len(evidence.evidences)} evidence sources with {evidence.fusion_method}",
+            metadata={"answer_mode": "generative"},
         )
 
         logger.info(
@@ -895,6 +1009,14 @@ Answer:"""
             GeneratedAnswer with answer text and metadata (without citations)
         """
         logger.info(f"Generating answer without citations in {mode} mode")
+        simple_query = query.query_type.value != "complex" and len(query.entities) <= 1
+        no_model_available = self.model is None and self.ollama_client is None
+        if self.model_type == "fallback" or simple_query or no_model_available:
+            extractive = self._generate_extractive(query, evidence, mode)
+            extractive.sources = []
+            extractive.metadata["citations_removed"] = True
+            return extractive
+
         # Extract evidence texts for fallback
         evidence_texts = [ev.content for ev in evidence.evidences]
 
