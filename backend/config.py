@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = Field(300, validation_alias="CACHE_TTL_SECONDS")
     cache_max_entries: int = Field(256, validation_alias="CACHE_MAX_ENTRIES")
     enable_streaming: bool = Field(True, validation_alias="ENABLE_STREAMING")
+    eager_startup: bool = Field(True, validation_alias="EAGER_STARTUP")
 
     # Safety Settings
     enable_safety_reflection: bool = Field(

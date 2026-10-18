@@ -2,7 +2,7 @@ PYTHON ?= python3
 VENV_PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,$(PYTHON))
 NPM ?= npm
 
-.PHONY: install install-ml setup test build run run-backend run-frontend docker-build
+.PHONY: install install-ml setup test build benchmark run run-backend run-frontend docker-build
 
 install:
 	$(PYTHON) -c "import sys; assert sys.version_info[:2] == (3, 11), 'Python 3.11 is required; see .python-version'"
@@ -23,6 +23,9 @@ test:
 
 build:
 	$(NPM) run build --prefix frontend
+
+benchmark:
+	$(VENV_PYTHON) scripts/benchmark_api.py
 
 run:
 	./start-dev.sh

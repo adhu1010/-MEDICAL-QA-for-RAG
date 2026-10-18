@@ -534,6 +534,7 @@ class AgentController:
         fused.metadata["support_score"] = round(
             self._calculate_support_score(fused.evidences, query), 4
         )
+        fused.metadata["selected_strategy"] = strategy.value
         self._retrieval_cache.set(cache_key, fused.model_copy(deep=True))
 
         logger.info(

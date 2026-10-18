@@ -58,6 +58,7 @@ The backend has these primary endpoints:
 | --- | --- | --- |
 | GET | `/api/health` | Component health |
 | POST | `/api/ask` | Answer a medical question |
+| POST | `/api/ask/stream` | Stream a validated answer as SSE |
 | POST | `/api/preprocess` | Inspect query processing |
 | GET | `/api/stats` | Retrieval statistics |
 
@@ -87,6 +88,34 @@ scripts in the repository are not part of the default check.
 For a clean dependency installation, `requirements.lock` is the committed
 Python lockfile and `frontend/package-lock.json` is the npm lockfile.
 
+### Latency and grounding controls
+
+The default path is evidence-first: simple questions use extractive answers,
+unavailable retrievers are skipped, hybrid retrievers run concurrently, and
+repeated questions use a bounded TTL cache. Answers are validated against the
+retrieved evidence before they are returned or streamed.
+
+Measure warm latency while the backend is running:
+
+```bash
+make benchmark
+```
+
+Useful settings in `.env` include:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `LLM_BACKEND` | `fallback` | Deterministic extractive answers without a model |
+| `LLM_TEMPERATURE` | `0.0` | Disables random sampling when a model is used |
+| `LLM_MAX_TOKENS` | `128` | Bounds model generation work |
+| `ANSWER_MIN_SUPPORT_SCORE` | `0.55` | Abstains when evidence support is weak |
+| `ENABLE_RESPONSE_CACHE` | `True` | Enables answer caching |
+| `CACHE_TTL_SECONDS` | `300` | Cache lifetime |
+| `EAGER_STARTUP` | `True` | Set `False` to defer initialization until first request |
+
+Streaming is validated streaming: retrieval and safety checks complete before
+chunks are sent, so the streaming endpoint cannot bypass the grounding gate.
+
 ## Optional model integrations
 
 The default runtime deliberately avoids network-backed model initialization.
@@ -109,17 +138,24 @@ external services. The frontend image is served by nginx and proxies `/api/`
 to the backend container.
 
 ```bash
+docker compose up --build
 ```
 
 Open <http://localhost:3000> for the containerised frontend. The API is at
+<http://localhost:8000>.
 
 ```bash
+docker compose up --build -d
+docker compose ps
+docker compose logs -f backend
+docker compose down
 ```
 
 Neo4j is available as an optional Compose profile for deployments that add
 their own graph configuration:
 
 ```bash
+docker compose --profile neo4j up --build
 ```
 
 The default backend remains configured for its local NetworkX graph.
@@ -140,3 +176,4 @@ docker-compose.yml       Backend/frontend deployment
 
 Generated vector stores, logs, virtual environments, model weights, and
 environment files are ignored. Use `.env.example` and
+`.env.frontend.example` as templates rather than committing local settings.

@@ -213,7 +213,7 @@ def _process_question(query: MedicalQuery) -> MedicalAnswer:
         retrieval_metadata = fused_evidence.metadata or {}
         actual_strategy = retrieval_metadata.get(
             "fallback_strategy",
-            suggested_strategy,
+            retrieval_metadata.get("selected_strategy", suggested_strategy),
         )
         initial_strategy = retrieval_metadata.get(
             "original_strategy",
@@ -404,12 +404,16 @@ async def startup_event():
     logger.info(f"CORS origins: {settings.cors_origins}")
     logger.info("")
 
-    # Initialize all components at startup.  Individual model integrations are
-    # optional; the core KG/sparse pipeline remains available without them.
-    try:
-        initialize_all_components()
-    except Exception as exc:
-        logger.exception(f"Optional startup component failed: {exc}")
+    # Optional integrations can be lazy-loaded on the first request to reduce
+    # process startup time. The default keeps the service ready before health
+    # checks pass.
+    if settings.eager_startup:
+        try:
+            initialize_all_components()
+        except Exception as exc:
+            logger.exception(f"Optional startup component failed: {exc}")
+    else:
+        logger.info("EAGER_STARTUP is disabled; deferring component initialization")
 
     logger.info("")
     logger.info("="*60)
