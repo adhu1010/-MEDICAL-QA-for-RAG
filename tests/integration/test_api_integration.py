@@ -107,3 +107,20 @@ def test_streaming_endpoint_returns_validated_completion(client):
     assert response.status_code == 200
     assert "event: complete" in response.text
     assert '"safety_validated":true' in response.text
+
+
+def test_response_cache_marks_repeated_questions(client):
+    from backend.main import response_cache
+
+    response_cache.clear()
+    payload = {
+        "question": "What are the symptoms of sinusitis?",
+        "mode": "patient",
+    }
+    first = client.post("/api/ask", json=payload)
+    second = client.post("/api/ask", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["metadata"]["cache_hit"] is False
+    assert second.json()["metadata"]["cache_hit"] is True

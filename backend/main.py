@@ -217,7 +217,7 @@ def _process_question(query: MedicalQuery) -> MedicalAnswer:
         )
         initial_strategy = retrieval_metadata.get(
             "original_strategy",
-            suggested_strategy,
+            retrieval_metadata.get("selected_strategy", suggested_strategy),
         )
     else:
         actual_strategy = generated_metadata.get("retrieval_strategy", suggested_strategy)
