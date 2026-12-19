@@ -19,7 +19,9 @@ scripts
 test_*.py
 *.pdf
 *.pptx
-*.txt
+CHROMADB_*.txt
+DOCUMENTATION_*.txt
+NER_MODE_*.txt
 *.bat
 *.sh
 Dockerfile
