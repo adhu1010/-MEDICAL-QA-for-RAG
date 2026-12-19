@@ -37,6 +37,7 @@ const App = () => {
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [localMessagesByChat, setLocalMessagesByChat] = useState({});
 
   const messagesEndRef = useRef(null);
 
@@ -45,11 +46,20 @@ const App = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   };
 
+  const activateLocalFallback = useCallback((reason) => {
+    console.warn("Switching to local session mode:", reason);
+    const defaultId = 'local-chat-1';
+    setDb(null);
+    setUserId('local-session');
+    setChats((prev) => (prev.length > 0 ? prev : [{ id: defaultId, title: 'New Chat', createdAt: new Date(), lastUpdatedAt: new Date() }]));
+    setCurrentChatId((prev) => prev || defaultId);
+    setIsAuthReady(true);
+  }, []);
+
   useEffect(() => {
-    // 1. Initialize Firebase
+    // 1. Initialize Firebase (with automatic local-session fallback if unavailable on deployed domain)
     if (!firebaseConfig.apiKey && Object.keys(firebaseConfig).length === 0) {
-      console.error("Firebase config is missing. Check environment globals.");
-      setError("Firebase not configured. Check environment setup.");
+      activateLocalFallback("Firebase config missing");
       return;
     }
 
@@ -60,12 +70,11 @@ const App = () => {
       setDb(newDb);
 
       // 2. Handle Authentication
-      onAuthStateChanged(newAuth, async (user) => {
+      const unsubscribeAuth = onAuthStateChanged(newAuth, async (user) => {
         if (user) {
           setUserId(user.uid);
           setIsAuthReady(true);
         } else {
-          // Attempt sign-in with custom token or anonymously
           try {
             if (initialAuthToken) {
               await signInWithCustomToken(newAuth, initialAuthToken);
@@ -73,16 +82,15 @@ const App = () => {
               await signInAnonymously(newAuth);
             }
           } catch (e) {
-            console.error("Authentication failed:", e);
-            setError("Authentication failed. Check Firebase config/rules.");
+            activateLocalFallback(e?.message || "Firebase auth failed");
           }
         }
       });
+      return () => unsubscribeAuth();
     } catch (e) {
-      console.error("Firebase initialization failed:", e);
-      setError("Failed to initialize Firebase services.");
+      activateLocalFallback(e?.message || "Firebase init failed");
     }
-  }, []);
+  }, [activateLocalFallback]);
 
   // 3. Firestore Listeners (Run only when DB and Auth are ready)
 
@@ -116,8 +124,13 @@ const App = () => {
 
   // Listener for Current Chat Messages
   useEffect(() => {
-    if (!db || !userId || !currentChatId) {
+    if (!currentChatId) {
       setMessages([]);
+      return;
+    }
+
+    if (!db || !userId) {
+      setMessages(localMessagesByChat[currentChatId] || []);
       return;
     }
 
@@ -160,13 +173,18 @@ const App = () => {
     });
 
     return () => unsubscribe();
-  }, [db, userId, currentChatId]);
+  }, [db, userId, currentChatId, localMessagesByChat]);
 
   // 4. Core Chat Functions
 
   const handleNewChat = useCallback(async () => {
-    if (!db || !userId) return;
     setIsSidebarOpen(false);
+    if (!db || !userId) {
+      const newId = `local-chat-${Date.now()}`;
+      setChats(prev => [{ id: newId, title: "New Chat", createdAt: new Date(), lastUpdatedAt: new Date() }, ...prev]);
+      setCurrentChatId(newId);
+      return;
+    }
 
     // Use cleanAppId in the collection reference path
     const chatsCollectionRef = collection(db, `artifacts/${cleanAppId}/users/${userId}/chats`);
@@ -203,7 +221,9 @@ const App = () => {
         confidence: Math.round(response.confidence * 100),
         persona: persona,
         mode: response.metadata?.retrieval_strategy || 'Unknown',
-        citation: response.sources?.map(s => `${s.title}: ${(s.content || "").substring(0, 100)}...`).join('\n') || 'No sources found',
+        citation: (response.sources && response.sources.length > 0)
+          ? response.sources.map(s => typeof s === 'string' ? s : `${s.title}: ${(s.content || "").substring(0, 100)}...`).join('\n')
+          : 'No sources found',
         safety_validated: response.safety_validated,
         entities: response.metadata?.entities_found || 0,
         evidence_count: response.metadata?.evidence_count || 0,
@@ -227,12 +247,55 @@ const App = () => {
 
   const handleSendMessage = async (e) => {
     e.preventDefault();
-    if (!input.trim() || !db || !userId || isSending) return;
+    if (!input.trim() || isSending) return;
 
     const userMessage = input.trim();
     setInput('');
     setIsSending(true);
     setError(null);
+
+    // Local session mode (no Firebase required)
+    if (!db || !userId) {
+      let chatID = currentChatId;
+      const initialTitle = userMessage.substring(0, 30) + '...';
+      if (!chatID) {
+        chatID = `local-chat-${Date.now()}`;
+        setCurrentChatId(chatID);
+        setChats(prev => [{ id: chatID, title: initialTitle, createdAt: new Date(), lastUpdatedAt: new Date() }, ...prev]);
+      } else if ((localMessagesByChat[chatID] || []).length === 0) {
+        setChats(prev => prev.map(c => (c.id === chatID ? { ...c, title: initialTitle } : c)));
+      }
+
+      const userEntry = { id: `u-${Date.now()}`, text: userMessage, role: 'user', timestamp: new Date() };
+      setLocalMessagesByChat(prev => {
+        const updated = [...(prev[chatID] || []), userEntry];
+        setMessages(updated);
+        return { ...prev, [chatID]: updated };
+      });
+
+      try {
+        const modelResponseJSON = await callBackendApi(userMessage);
+        let parsedText = modelResponseJSON;
+        let metadata = null;
+        try {
+          const json = JSON.parse(modelResponseJSON);
+          parsedText = json.text;
+          metadata = json;
+        } catch {}
+        const modelEntry = { id: `m-${Date.now()}`, text: parsedText, metadata, role: 'model', timestamp: new Date() };
+        setLocalMessagesByChat(prev => {
+          const updated = [...(prev[chatID] || []), modelEntry];
+          setMessages(updated);
+          return { ...prev, [chatID]: updated };
+        });
+        scrollToBottom();
+      } catch (err) {
+        setError("An error occurred while fetching the model response.");
+      } finally {
+        setIsSending(false);
+      }
+      return;
+    }
 
     let chatID = currentChatId;
 
@@ -292,6 +355,20 @@ const App = () => {
   const handleDeleteChat = async (e, chatId) => {
     e.stopPropagation();
     if (!window.confirm("Are you sure you want to delete this chat?")) return;
+
+    if (!db || !userId) {
+      setChats(prev => prev.filter(c => c.id !== chatId));
+      setLocalMessagesByChat(prev => {
+        const copy = { ...prev };
+        delete copy[chatId];
+        return copy;
+      });
+      if (currentChatId === chatId) {
+        setCurrentChatId(null);
+        setMessages([]);
+      }
+      return;
+    }
 
     try {
       const chatDocRef = doc(db, `artifacts/${cleanAppId}/users/${userId}/chats`, chatId);

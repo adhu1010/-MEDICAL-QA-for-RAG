@@ -1,16 +1,25 @@
 from typing import List, Optional, Any, Dict
-from langchain.agents import AgentExecutor, create_react_agent, Tool
-from langchain_community.chat_models import ChatOllama
-from langchain_core.prompts import PromptTemplate
-from loguru import logger
 import threading
+from loguru import logger
+
+try:
+    from langchain.agents import AgentExecutor, create_react_agent, Tool
+    from langchain_community.chat_models import ChatOllama
+    from langchain_core.prompts import PromptTemplate
+    LANGCHAIN_AVAILABLE = True
+except ImportError:
+    AgentExecutor = None
+    create_react_agent = None
+    Tool = None
+    ChatOllama = None
+    PromptTemplate = None
+    LANGCHAIN_AVAILABLE = False
 
 from backend.config import settings, agent_config
 from backend.models import ProcessedQuery, MedicalQuery, UserMode, GeneratedAnswer, RetrievalStrategy
 from backend.agents.agent_controller import get_agent_controller
 from backend.generators.answer_generator import AnswerGenerator
 from backend.preprocessing import get_query_preprocessor
-from backend.models import UserMode
 
 class MedicalReActAgent:
     """
@@ -33,14 +42,20 @@ class MedicalReActAgent:
         self.agent_controller = get_agent_controller()
         self.preprocessor = get_query_preprocessor()
         
-        # Initialize fallback generator explicitly as HuggingFace (BioGPT)
-        # This ensures we have a dedicated fallback even if main config is Ollama
-        self.fallback_generator = AnswerGenerator(model_type="huggingface")
+        # Initialize primary/fallback generator according to settings (auto-detects cloud/local)
+        self.fallback_generator = AnswerGenerator()
         
         self.enabled = False
         self.agent_executor = None
+        self._thread_local = threading.local()
         
-        self._init_agent()
+        if LANGCHAIN_AVAILABLE and self.fallback_generator.model_type == "ollama":
+            self._init_agent()
+        else:
+            logger.info(
+                f"ReAct Ollama loop skipped (backend={self.fallback_generator.model_type}, "
+                f"langchain={LANGCHAIN_AVAILABLE}); using direct RAG pipeline."
+            )
         self._initialized = True
 
     def _init_agent(self):
@@ -140,14 +155,21 @@ Thought:{agent_scratchpad}'''
             if not fused.evidences:
                 return "No relevant medical information found."
             
-            # Format output for the agent
+            # Format output for the agent and record full citations in thread-local buffer
             results = []
+            collected_sources = getattr(self._thread_local, "sources", None)
+            collected_raw_evidences = getattr(self._thread_local, "raw_evidences", None)
             for i, ev in enumerate(fused.evidences[:5], 1): # Top 5 evidences
                 content = ev.content.strip()
+                citation = ev.metadata.get("citation") or ev.source_type
+                if collected_sources is not None and citation not in collected_sources:
+                    collected_sources.append(str(citation))
+                if collected_raw_evidences is not None:
+                    collected_raw_evidences.append(content)
                 # Truncate very long content to fit context window
                 if len(content) > 500:
                     content = content[:500] + "..."
-                results.append(f"[{i}] {content} (Source: {ev.source_type})")
+                results.append(f"[{i}] {content} (Citation: {citation})")
             
             return "\n\n".join(results)
             
@@ -175,16 +197,23 @@ Thought:{agent_scratchpad}'''
             
             input_text = f"{query.original_question}{instruction}"
             
+            # Track citations and full evidence texts per invocation
+            self._thread_local.sources = []
+            self._thread_local.raw_evidences = []
+
             # Invoke Agent
             response = self.agent_executor.invoke({"input": input_text})
             final_answer_text = response.get("output", "")
             intermediate_steps = response.get("intermediate_steps", [])
             
-            # Extract evidence from tool observations
-            evidence_texts = []
-            for action, observation in intermediate_steps:
-                if action.tool == "search_medical_knowledge":
-                    evidence_texts.append(str(observation))
+            # Prefer full untruncated evidence texts when available
+            evidence_texts = list(self._thread_local.raw_evidences)
+            if not evidence_texts:
+                for action, observation in intermediate_steps:
+                    if action.tool == "search_medical_knowledge":
+                        evidence_texts.append(str(observation))
+
+            sources = list(self._thread_local.sources)[:5]
             
             # Validate Answer
             if not final_answer_text or "Agent stopped" in final_answer_text:
@@ -193,7 +222,7 @@ Thought:{agent_scratchpad}'''
             return GeneratedAnswer(
                 answer=final_answer_text,
                 confidence=0.85, # ReAct generally yields higher confidence if successful
-                sources=[], # LangChain doesn't easily propagate source objects back
+                sources=sources,
                 reasoning="Generated via Meditron ReAct Agent",
                 evidence_texts=evidence_texts,
                 metadata={'agent_type': 'react_meditron', 'intermediate_steps_count': len(intermediate_steps)}
@@ -222,7 +251,7 @@ Thought:{agent_scratchpad}'''
             # 4. Attach evidence texts for safety check and metadata
             generated.evidence_texts = [ev.content for ev in fused_evidence.evidences]
             generated.metadata.update(fused_evidence.metadata)
-            generated.metadata['agent_type'] = 'fallback_rag_biogpt'
+            generated.metadata['agent_type'] = f'rag_{self.fallback_generator.model_type}'
             
             return generated
             

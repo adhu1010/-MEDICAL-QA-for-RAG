@@ -16,28 +16,66 @@ class AnswerGenerator:
     Generates medical answers using LLMs with retrieved evidence
     """
 
-    def __init__(self, model_type: str = "huggingface"):
+    def __init__(self, model_type: Optional[str] = None):
         """
         Initialize answer generator
 
         Args:
-            model_type: "ollama" for Meditron, "huggingface" for BioGPT/FLAN-T5, or "openai" for GPT
+            model_type: "auto", "ollama", "openai", "huggingface_api", "huggingface", or "template"
         """
-        # Use backend setting from config if not explicitly specified
-        if model_type == "huggingface" and hasattr(settings, 'llm_backend'):
-            model_type = settings.llm_backend
+        if model_type is None:
+            model_type = getattr(settings, "llm_backend", "auto")
 
-        self.model_type = model_type
+        if str(model_type).lower() == "auto":
+            model_type = self._resolve_auto_backend()
+
+        self.model_type = str(model_type).lower()
         self.model = None
         self.tokenizer = None
         self.ollama_client = None
 
-        if model_type == "ollama":
+        if self.model_type == "ollama":
             self._init_ollama()
-        elif model_type == "huggingface":
+        elif self.model_type == "huggingface":
             self._init_huggingface()
-        elif model_type == "openai":
+        elif self.model_type == "openai":
             self._init_openai()
+        elif self.model_type == "huggingface_api":
+            self._init_huggingface_api()
+        else:
+            self.model_type = "template"
+            logger.info("AnswerGenerator initialized in extractive template fallback mode")
+
+    @staticmethod
+    def _resolve_auto_backend() -> str:
+        """Select the best available LLM backend for local or serverless environments."""
+        import os
+
+        openai_key = getattr(settings, "openai_api_key", None) or getattr(settings, "ai_gateway_api_key", None)
+        if openai_key and openai_key != "your_openai_api_key_here":
+            return "openai"
+
+        hf_key = getattr(settings, "huggingface_api_key", None)
+        if hf_key and hf_key != "your_huggingface_key_here":
+            return "huggingface_api"
+
+        is_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+        ollama_url = getattr(settings, "ollama_base_url", "http://localhost:11434")
+        if not is_serverless or ("localhost" not in ollama_url and "127.0.0.1" not in ollama_url):
+            try:
+                import ollama  # noqa: F401
+                return "ollama"
+            except ImportError:
+                pass
+
+        if not is_serverless:
+            try:
+                import transformers  # noqa: F401
+                return "huggingface"
+            except ImportError:
+                pass
+
+        return "template"
 
     def _init_ollama(self):
         """Initialize Ollama client for Meditron or other local models"""
@@ -95,19 +133,37 @@ class AnswerGenerator:
             self.model = None
 
     def _init_openai(self):
-        """Initialize OpenAI API client"""
+        """Initialize OpenAI or Vercel AI Gateway compatible client"""
         try:
             import openai
 
-            if not settings.openai_api_key:
-                raise ValueError("OpenAI API key not configured")
+            api_key = getattr(settings, "ai_gateway_api_key", None) or settings.openai_api_key
+            if not api_key or api_key == "your_openai_api_key_here":
+                raise ValueError("OpenAI / AI Gateway API key not configured")
 
-            self.model = openai.OpenAI(api_key=settings.openai_api_key)
-            logger.info("OpenAI client initialized")
+            base_url = getattr(settings, "openai_base_url", None)
+            if not base_url and getattr(settings, "ai_gateway_api_key", None):
+                base_url = "https://ai-gateway.vercel.sh/v1"
+
+            client_kwargs = {"api_key": api_key}
+            if base_url:
+                client_kwargs["base_url"] = base_url
+
+            self.model = openai.OpenAI(**client_kwargs)
+            logger.info(f"OpenAI-compatible client initialized (base_url={base_url or 'api.openai.com'})")
 
         except Exception as e:
-            logger.error(f"Failed to initialize OpenAI: {e}")
+            logger.error(f"Failed to initialize OpenAI client: {e}")
             self.model = None
+
+    def _init_huggingface_api(self):
+        """Verify HuggingFace Inference API key configuration"""
+        hf_key = getattr(settings, "huggingface_api_key", None)
+        if not hf_key or hf_key == "your_huggingface_key_here":
+            logger.warning("HuggingFace API key not configured; falling back to template generation")
+            self.model_type = "template"
+        else:
+            logger.info("HuggingFace Inference API backend ready")
 
     def _create_prompt(
         self,
@@ -246,29 +302,63 @@ Answer in simple terms:"""
         return prompt
 
     def _generate_with_openai(self, prompt: str, evidence_texts: Optional[List[str]] = None) -> str:
-        """Generate answer using OpenAI API"""
+        """Generate answer using OpenAI or Vercel AI Gateway API"""
         if not self.model:
             return self._generate_fallback(prompt, evidence_texts or [])
 
         try:
-            # Type ignore for OpenAI API since it's dynamically typed
+            model_name = getattr(settings, "openai_model", "gpt-4o-mini")
             response = self.model.chat.completions.create(  # type: ignore
-                model="gpt-3.5-turbo",
+                model=model_name,
                 messages=[
                     {"role": "system",
-                        "content": "You are a knowledgeable medical assistant."},
+                        "content": "You are a knowledgeable medical assistant. Base your answer strictly on the provided medical evidence."},
                     {"role": "user", "content": prompt}
                 ],
                 temperature=settings.llm_temperature,
                 max_tokens=settings.llm_max_tokens
             )
 
-            # Type ignore for OpenAI API since it's dynamically typed
             answer = response.choices[0].message.content  # type: ignore
-            return answer or ""
+            return (answer or "").strip() or self._generate_fallback(prompt, evidence_texts or [])
 
         except Exception as e:
             logger.error(f"Error generating with OpenAI: {e}")
+            return self._generate_fallback(prompt, evidence_texts or [])
+
+    def _generate_with_huggingface_api(self, prompt: str, evidence_texts: Optional[List[str]] = None) -> str:
+        """Generate answer using HuggingFace Inference API"""
+        hf_key = getattr(settings, "huggingface_api_key", None)
+        if not hf_key:
+            return self._generate_fallback(prompt, evidence_texts or [])
+
+        try:
+            import requests
+            model_id = settings.llm_model
+            url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
+            resp = requests.post(
+                url,
+                headers={"Authorization": f"Bearer {hf_key}"},
+                json={
+                    "inputs": prompt,
+                    "parameters": {
+                        "max_new_tokens": min(256, settings.llm_max_tokens),
+                        "temperature": settings.llm_temperature,
+                        "return_full_text": False,
+                    },
+                    "options": {"wait_for_model": True},
+                },
+                timeout=45,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, list) and payload:
+                text = payload[0].get("generated_text", "").strip()
+                if text:
+                    return text
+            return self._generate_fallback(prompt, evidence_texts or [])
+        except Exception as e:
+            logger.error(f"Error generating with HuggingFace Inference API: {e}")
             return self._generate_fallback(prompt, evidence_texts or [])
 
     def _generate_with_ollama(self, prompt: str, evidence_texts: Optional[List[str]] = None) -> str:
@@ -779,6 +869,20 @@ Answer:"""
                 prompt,
                 evidence_texts=evidence_texts
             )
+        elif self.model_type == "openai":
+            logger.info(f"Generating answer with OpenAI/Gateway ({getattr(settings, 'openai_model', 'gpt-4o-mini')})")
+            answer_text = self._generate_with_openai(
+                prompt,
+                evidence_texts=evidence_texts
+            )
+        elif self.model_type == "huggingface_api":
+            logger.info(f"Generating answer with HuggingFace Inference API ({settings.llm_model})")
+            answer_text = self._generate_with_huggingface_api(
+                prompt,
+                evidence_texts=evidence_texts
+            )
+        elif self.model_type == "template":
+            answer_text = self._generate_fallback(prompt, evidence_texts=evidence_texts)
         else:
             # Use HuggingFace (BioGPT) or fallback
             logger.info(
@@ -796,15 +900,22 @@ Answer:"""
         if mode == UserMode.PATIENT:
             answer_text += "\n\n⚠️ Important: This information is for educational purposes only. Always consult with a qualified healthcare professional before making any medical decisions."
 
-        # Extract sources
+        # Extract formatted, deduplicated citations
         sources = []
+        seen_sources = set()
         for ev in evidence.evidences[:5]:  # Show up to 5 sources
-            source_info = f"{ev.metadata.get('source', 'Unknown').upper()}"
-            if 'pmid' in ev.metadata:
-                source_info += f" (PMID: {ev.metadata['pmid']})"
-            elif 'category' in ev.metadata:
-                source_info += f" - {ev.metadata['category']}"
-            sources.append(source_info)
+            citation = ev.metadata.get("citation")
+            if citation:
+                source_info = str(citation).strip()
+            else:
+                source_info = f"{ev.metadata.get('source', 'Unknown').upper()}"
+                if ev.metadata.get('pmid'):
+                    source_info += f" (PMID: {ev.metadata['pmid']})"
+                elif ev.metadata.get('category'):
+                    source_info += f" - {ev.metadata['category']}"
+            if source_info and source_info not in seen_sources:
+                seen_sources.add(source_info)
+                sources.append(source_info)
 
         generated = GeneratedAnswer(
             answer=answer_text,

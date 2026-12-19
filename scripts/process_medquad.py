@@ -17,13 +17,17 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+PROJECT_ROOT = Path(__file__).parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+
+
 def find_medquad_directory():
     """Find the MedQuAD directory"""
-    # Check common locations
+    # Check common locations inside project data directory
     possible_paths = [
-        Path("../data/MedQuAD-master"),
-        Path("../../data/MedQuAD-master"),
-        Path("c:/Users/eahkf/AppData/Roaming/Qoder/User/globalStorage/alefragnani.project-manager/data/MedQuAD-master"),
+        DATA_DIR / "MedQuAD-master",
+        DATA_DIR / "medquad_full",
+        DATA_DIR / "medquad" / "MedQuAD-master",
     ]
     
     for path in possible_paths:
@@ -32,21 +36,26 @@ def find_medquad_directory():
             return path
     
     logger.error("MedQuAD directory not found!")
-    logger.error("Expected location: data/MedQuAD-master")
+    logger.error(f"Expected location: {DATA_DIR / 'MedQuAD-master'} or {DATA_DIR / 'medquad_full'}")
     return None
 
 
 def parse_medquad_xml(xml_path: Path):
-    """Parse a single MedQuAD XML file to extract QA pairs"""
+    """Parse a single MedQuAD XML file to extract QA pairs with source/URL citations"""
     try:
         tree = ET.parse(xml_path)
         root = tree.getroot()
         
         qa_pairs = []
         
+        # Extract document-level citation metadata (<Document id="..." source="..." url="...">)
+        doc_id = (root.attrib.get("id") or "").strip()
+        doc_source = (root.attrib.get("source") or "").strip()
+        doc_url = (root.attrib.get("url") or "").strip()
+
         # Extract document focus (disease/condition name)
         focus_elem = root.find('.//Focus')
-        focus = focus_elem.text if focus_elem is not None else ''
+        focus = "".join(focus_elem.itertext()).strip() if focus_elem is not None else ''
         
         # Extract QAPairs
         for qa_pair in root.findall('.//QAPair'):
@@ -54,14 +63,19 @@ def parse_medquad_xml(xml_path: Path):
             answer_elem = qa_pair.find('Answer')
             
             if question_elem is not None and answer_elem is not None:
-                question = question_elem.text
-                answer = answer_elem.text
+                question = "".join(question_elem.itertext()).strip()
+                answer = "".join(answer_elem.itertext()).strip()
+                qtype = (question_elem.attrib.get("qtype") or "general").strip()
                 
                 if question and answer:
                     qa_pairs.append({
-                        'question': question.strip(),
-                        'answer': answer.strip(),
-                        'focus': focus.strip() if focus else '',
+                        'question': question,
+                        'answer': answer,
+                        'focus': focus,
+                        'type': qtype,
+                        'source': doc_source,
+                        'url': doc_url,
+                        'doc_id': doc_id,
                         'source_file': xml_path.stem
                     })
         
@@ -141,8 +155,8 @@ def process_all_medquad():
         category_stats[category_name] = len(qa_pairs)
     
     # Save to JSON
-    output_dir = Path("../data")
-    output_dir.mkdir(exist_ok=True)
+    output_dir = DATA_DIR
+    output_dir.mkdir(parents=True, exist_ok=True)
     
     output_file = output_dir / "medquad_processed.json"
     
@@ -174,8 +188,8 @@ def download_disease_ontology():
     
     import urllib.request
     
-    data_dir = Path("../data")
-    data_dir.mkdir(exist_ok=True)
+    data_dir = DATA_DIR
+    data_dir.mkdir(parents=True, exist_ok=True)
     
     url = "https://github.com/DiseaseOntology/HumanDiseaseOntology/raw/main/src/ontology/doid.obo"
     dest_path = data_dir / "disease_ontology.obo"
@@ -255,10 +269,18 @@ def parse_disease_ontology(obo_path: Path):
     if current_term and 'name' in current_term:
         diseases.append(current_term)
     
+    # Resolve DOID parent IDs to human-readable disease names
+    id_to_name = {d['id']: d['name'] for d in diseases if d.get('id') and d.get('name')}
+    for disease in diseases:
+        for rel in disease.get('relationships', []):
+            target_id = rel.get('target', '')
+            rel['target_id'] = target_id
+            rel['target_name'] = id_to_name.get(target_id, target_id)
+
     logger.info(f"Parsed {len(diseases)} disease terms")
     
     # Save to JSON
-    output_path = Path("../data/disease_ontology_processed.json")
+    output_path = DATA_DIR / "disease_ontology_processed.json"
     with open(output_path, 'w', encoding='utf-8') as f:
         json.dump(diseases, f, indent=2, ensure_ascii=False)
     

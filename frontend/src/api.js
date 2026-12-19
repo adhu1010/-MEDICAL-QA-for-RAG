@@ -3,7 +3,21 @@
  * Handles all communication with the FastAPI backend
  */
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'; // Default to localhost:8000 for backend
+const rawEnvUrl = import.meta.env.VITE_API_BASE_URL;
+const isBrowserProd =
+  typeof window !== 'undefined' &&
+  window.location.hostname !== 'localhost' &&
+  window.location.hostname !== '127.0.0.1';
+const isLocalhostUrl =
+  typeof rawEnvUrl === 'string' &&
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(rawEnvUrl);
+
+const API_BASE_URL =
+  rawEnvUrl !== undefined && !(isBrowserProd && isLocalhostUrl)
+    ? rawEnvUrl
+    : isBrowserProd
+      ? ''
+      : 'http://localhost:8000';
 
 /**
  * API Client class for backend communication

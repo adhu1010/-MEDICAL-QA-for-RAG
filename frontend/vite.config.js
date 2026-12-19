@@ -22,20 +22,14 @@ export default defineConfig({
   },
   
   build: {
-    // Production build configuration
+    // Production build configuration (esbuild is built into Vite 5)
     outDir: 'dist',
     sourcemap: false,
-    minify: 'terser',
-    terserOptions: {
-      compress: {
-        drop_console: true,
-        drop_debugger: true,
-      },
-    },
+    minify: 'esbuild',
   },
   
   // Environment variables
   define: {
-    __API_BASE_URL__: JSON.stringify(process.env.VITE_API_BASE_URL || 'http://localhost:8000'),
+    __API_BASE_URL__: JSON.stringify(process.env.VITE_API_BASE_URL || ''),
   },
 })

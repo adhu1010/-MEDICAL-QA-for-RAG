@@ -38,7 +38,8 @@ class PubMedAPI:
         # Rate limits: 3 req/sec without key, 10 req/sec with key
         self.rate_limit = 0.1 if api_key else 0.34
         
-        self.data_dir = Path("../data/enterprise/pubmed")
+        project_root = Path(__file__).parent.parent
+        self.data_dir = project_root / "data" / "pubmed"
         self.data_dir.mkdir(parents=True, exist_ok=True)
     
     def search(self, query: str, max_results: int = 100) -> List[str]:
@@ -118,41 +119,70 @@ class PubMedAPI:
                 try:
                     # Extract PMID
                     pmid_elem = article_elem.find('.//PMID')
-                    pmid = pmid_elem.text if pmid_elem is not None else ''
+                    pmid = pmid_elem.text.strip() if pmid_elem is not None and pmid_elem.text else ''
                     
-                    # Extract title
+                    # Extract title (itertext handles inline formatting tags like <i>, <sup>)
                     title_elem = article_elem.find('.//ArticleTitle')
-                    title = title_elem.text if title_elem is not None else ''
+                    title = ''.join(title_elem.itertext()).strip() if title_elem is not None else ''
                     
-                    # Extract abstract
+                    # Extract abstract (preserve structured section labels like BACKGROUND/RESULTS)
                     abstract_parts = []
                     for abstract_elem in article_elem.findall('.//AbstractText'):
-                        text = abstract_elem.text or ''
-                        abstract_parts.append(text)
+                        text = ''.join(abstract_elem.itertext()).strip()
+                        if not text:
+                            continue
+                        label = abstract_elem.attrib.get('Label')
+                        abstract_parts.append(f"{label}: {text}" if label else text)
                     abstract = ' '.join(abstract_parts)
+
+                    # Extract authors
+                    authors_list = []
+                    for author_elem in article_elem.findall('.//AuthorList/Author'):
+                        last = author_elem.findtext('LastName') or ''
+                        initials = author_elem.findtext('Initials') or ''
+                        collective = author_elem.findtext('CollectiveName') or ''
+                        if last:
+                            authors_list.append(f"{last} {initials}".strip())
+                        elif collective:
+                            authors_list.append(collective.strip())
+                    authors = ', '.join(authors_list[:6])
+                    if len(authors_list) > 6:
+                        authors += ' et al.'
+
+                    # Extract DOI
+                    doi = ''
+                    for id_elem in article_elem.findall('.//ArticleIdList/ArticleId'):
+                        if id_elem.attrib.get('IdType') == 'doi' and id_elem.text:
+                            doi = id_elem.text.strip()
+                            break
                     
                     # Extract journal
                     journal_elem = article_elem.find('.//Journal/Title')
-                    journal = journal_elem.text if journal_elem is not None else ''
+                    journal = journal_elem.text.strip() if journal_elem is not None and journal_elem.text else ''
                     
                     # Extract publication year
                     year_elem = article_elem.find('.//PubDate/Year')
-                    year = year_elem.text if year_elem is not None else ''
+                    if year_elem is None:
+                        year_elem = article_elem.find('.//PubDate/MedlineDate')
+                    year = year_elem.text.strip()[:4] if year_elem is not None and year_elem.text else ''
                     
                     # Extract MeSH keywords
                     keywords = []
                     for mesh_elem in article_elem.findall('.//MeshHeading/DescriptorName'):
                         if mesh_elem.text:
-                            keywords.append(mesh_elem.text)
+                            keywords.append(mesh_elem.text.strip())
                     
                     if title and abstract:
                         articles.append({
                             'pmid': pmid,
+                            'doi': doi,
                             'title': title,
                             'abstract': abstract,
+                            'authors': authors,
                             'journal': journal,
-                            'year': year,
-                            'keywords': keywords
+                            'year': int(year) if year.isdigit() else year,
+                            'keywords': keywords,
+                            'url': f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ''
                         })
                 except Exception as e:
                     logger.warning(f"Failed to parse article: {e}")
@@ -162,17 +192,24 @@ class PubMedAPI:
         
         return articles
     
-    def download_medical_topics(self, topics: List[str], articles_per_topic: int = 50):
-        """Download articles for multiple medical topics"""
+    def download_medical_topics(
+        self,
+        topics: List[str],
+        articles_per_topic: int = 50,
+        output_filename: str = "pubmed_articles.json",
+    ):
+        """Download articles for multiple medical topics (deduplicated by PMID)"""
         logger.info(f"Downloading articles for {len(topics)} medical topics")
         
         all_articles = []
+        seen_pmids = set()
         
         for topic in topics:
             logger.info(f"\nProcessing topic: {topic}")
             
             # Search for topic
             pmids = self.search(f"{topic}[Title/Abstract]", max_results=articles_per_topic)
+            pmids = [p for p in pmids if p not in seen_pmids]
             
             if not pmids:
                 continue
@@ -180,25 +217,40 @@ class PubMedAPI:
             # Fetch abstracts
             articles = self.fetch_abstracts(pmids)
             
-            # Add topic tag
+            # Add topic tag and deduplicate
             for article in articles:
+                pmid = article.get('pmid')
+                if pmid and pmid in seen_pmids:
+                    continue
+                if pmid:
+                    seen_pmids.add(pmid)
                 article['topic'] = topic
-            
-            all_articles.extend(articles)
+                all_articles.append(article)
             
             time.sleep(self.rate_limit)
         
-        # Save to JSON
-        output_file = self.data_dir / "pubmed_articles.json"
+        # Save to JSON (merge with existing file if present)
+        output_file = self.data_dir / output_filename
+        if output_file.exists():
+            try:
+                existing = json.loads(output_file.read_text(encoding='utf-8'))
+                existing_pmids = {a.get('pmid') for a in existing if a.get('pmid')}
+                merged = list(existing) + [a for a in all_articles if a.get('pmid') not in existing_pmids]
+                all_articles_to_save = merged
+            except Exception:
+                all_articles_to_save = all_articles
+        else:
+            all_articles_to_save = all_articles
+
         with open(output_file, 'w', encoding='utf-8') as f:
-            json.dump(all_articles, f, indent=2, ensure_ascii=False)
+            json.dump(all_articles_to_save, f, indent=2, ensure_ascii=False)
         
         logger.info(f"\n{'=' * 60}")
-        logger.info(f"Downloaded {len(all_articles)} total articles")
+        logger.info(f"Downloaded {len(all_articles)} new articles (total saved: {len(all_articles_to_save)})")
         logger.info(f"Saved to: {output_file}")
         logger.info("=" * 60)
         
-        return all_articles
+        return all_articles_to_save
 
 
 def download_pubmed_for_medical_domains(email: str, api_key: Optional[str] = None):
@@ -241,15 +293,22 @@ def download_pubmed_for_medical_domains(email: str, api_key: Optional[str] = Non
 
 def main():
     """Main entry point"""
+    import argparse
     import sys
-    
+
+    parser = argparse.ArgumentParser(description="Download PubMed abstracts with full citation metadata")
+    parser.add_argument("--email", default=os.getenv("PUBMED_EMAIL"), help="NCBI contact email (or set PUBMED_EMAIL)")
+    parser.add_argument("--api-key", default=os.getenv("PUBMED_API_KEY"), help="Optional NCBI API key")
+    parser.add_argument("--topics", nargs="+", help="Custom list of medical topics to search")
+    parser.add_argument("--max-results", type=int, default=30, help="Articles to fetch per topic (default: 30)")
+    parser.add_argument("--output", default="pubmed_articles.json", help="Output filename inside data/pubmed/")
+    args = parser.parse_args()
+
     print("=" * 60)
     print("PubMed Medical Literature Downloader")
     print("=" * 60)
     
-    # Get email from environment or user input
-    email = os.getenv('PUBMED_EMAIL')
-    
+    email = args.email
     if not email:
         print("\nNCBI requires an email address for API access.")
         email = input("Enter your email: ").strip()
@@ -258,21 +317,22 @@ def main():
         print("❌ No email provided. Exiting.")
         sys.exit(1)
     
-    # Get API key (optional)
-    api_key = os.getenv('PUBMED_API_KEY')
-    
-    if not api_key:
-        has_key = input("\nDo you have an NCBI API key? (y/n) [n]: ").lower().strip()
-        if has_key == 'y':
-            api_key = input("Enter API key: ").strip()
-    
+    api_key = args.api_key
     try:
-        articles = download_pubmed_for_medical_domains(email, api_key)
+        if args.topics:
+            api = PubMedAPI(email, api_key)
+            articles = api.download_medical_topics(
+                args.topics,
+                articles_per_topic=args.max_results,
+                output_filename=args.output,
+            )
+        else:
+            articles = download_pubmed_for_medical_domains(email, api_key)
         
-        print(f"\n✓ Successfully downloaded {len(articles)} articles")
+        print(f"\n✓ Total articles saved: {len(articles)}")
         print("\nNext steps:")
-        print("1. Run: python scripts/build_vector_store.py --pubmed")
-        print("   (This will add PubMed articles to vector store)")
+        print("1. Run: python scripts/build_vector_store.py --reset")
+        print("2. Run: python scripts/build_knowledge_graph.py")
         
     except KeyboardInterrupt:
         print("\n\n⚠️  Download cancelled by user.")

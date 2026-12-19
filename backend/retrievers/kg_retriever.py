@@ -1,7 +1,10 @@
 """
 Knowledge Graph retrieval using Neo4j/NetworkX
 """
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Iterable, Tuple
+from pathlib import Path
+import pickle
+import re
 import networkx as nx
 from loguru import logger
 
@@ -25,6 +28,8 @@ class KnowledgeGraphRetriever:
             self.use_neo4j = getattr(settings, "neo4j_enabled", False)
         else:
             self.use_neo4j = use_neo4j
+        self.graph_path = Path(getattr(settings, "kg_store_path", "./data/knowledge_graph.pkl"))
+        self.neo4j_database = getattr(settings, "neo4j_database", "neo4j")
         self.graph = None
         self.neo4j_driver = None
 
@@ -34,35 +39,131 @@ class KnowledgeGraphRetriever:
             self._init_networkx()
 
     def _init_neo4j(self):
-        """Initialize Neo4j connection"""
+        """Initialize cloud/managed Neo4j connection with pooling, schema constraints, and indexes"""
         try:
             from neo4j import GraphDatabase
 
             self.neo4j_driver = GraphDatabase.driver(
                 settings.neo4j_uri,
-                auth=(settings.neo4j_user, settings.neo4j_password)
+                auth=(settings.neo4j_user, settings.neo4j_password),
+                max_connection_pool_size=getattr(settings, "neo4j_max_connection_pool_size", 50),
+                connection_timeout=getattr(settings, "neo4j_connection_timeout", 15.0),
+                connection_acquisition_timeout=30.0,
+                max_transaction_retry_time=30.0,
             )
 
-            # Test connection
-            with self.neo4j_driver.session() as session:
+            # Verify connectivity (supports AuraDB neo4j+s:// and local bolt://)
+            if hasattr(self.neo4j_driver, "verify_connectivity"):
+                self.neo4j_driver.verify_connectivity()
+            with self.neo4j_driver.session(database=self.neo4j_database) as session:
                 result = session.run("RETURN 1")
                 result.single()
 
-            logger.info("Neo4j connection established")
+            self._ensure_neo4j_schema()
+            logger.info(
+                f"Neo4j connection established (database={self.neo4j_database})"
+            )
 
         except Exception as e:
+            if not getattr(settings, "neo4j_fallback_to_networkx", True):
+                logger.error(f"Neo4j connection failed and fallback disabled: {e}")
+                raise
             logger.warning(
-                f"Failed to connect to Neo4j: {e}. Falling back to NetworkX")
+                f"Failed to connect to Neo4j: {e}. Falling back to NetworkX"
+            )
             self.use_neo4j = False
             self._init_networkx()
 
+    def _ensure_neo4j_schema(self):
+        """Create uniqueness constraints and indexes idempotently for production Neo4j queries."""
+        if not self.neo4j_driver:
+            return
+        statements = [
+            "CREATE CONSTRAINT entity_name_unique IF NOT EXISTS FOR (e:Entity) REQUIRE e.name IS UNIQUE",
+            "CREATE INDEX entity_name_lower_idx IF NOT EXISTS FOR (e:Entity) ON (e.name_lower)",
+            "CREATE FULLTEXT INDEX entity_fulltext_idx IF NOT EXISTS FOR (e:Entity) ON EACH [e.name, e.description]",
+        ]
+        with self.neo4j_driver.session(database=self.neo4j_database) as session:
+            for stmt in statements:
+                try:
+                    session.run(stmt)
+                except Exception as exc:
+                    logger.debug(f"Schema statement skipped ({stmt[:45]}...): {exc}")
+
     def _init_networkx(self):
-        """Initialize in-memory NetworkX graph"""
+        """Initialize in-memory NetworkX graph (loading persisted KG if present)"""
+        if self.graph_path.exists():
+            try:
+                with open(self.graph_path, "rb") as f:
+                    loaded = pickle.load(f)
+                if isinstance(loaded, nx.MultiDiGraph):
+                    self.graph = loaded
+                    logger.info(
+                        f"Loaded persisted NetworkX knowledge graph from {self.graph_path} "
+                        f"({len(self.graph.nodes)} nodes, {len(self.graph.edges)} edges)"
+                    )
+                    return
+            except Exception as e:
+                logger.warning(f"Failed to load persisted KG at {self.graph_path}: {e}")
+
         self.graph = nx.MultiDiGraph()
         logger.info("Initialized NetworkX knowledge graph")
 
-        # Add sample medical knowledge (would be loaded from UMLS in production)
+        # Add sample medical knowledge (supplemented by build_knowledge_graph.py)
         self._add_sample_knowledge()
+
+    def reset_graph(self, keep_sample: bool = True):
+        """Reset the knowledge graph (supports both NetworkX and Neo4j)."""
+        if self.use_neo4j and self.neo4j_driver:
+            with self.neo4j_driver.session(database=self.neo4j_database) as session:
+                session.run("MATCH (n:Entity) DETACH DELETE n")
+            logger.info("Cleared existing :Entity nodes in Neo4j")
+            return
+        self.graph = nx.MultiDiGraph()
+        if keep_sample:
+            self._add_sample_knowledge()
+
+    def save_graph(self, path: Optional[Path] = None) -> bool:
+        """Persist NetworkX knowledge graph to disk."""
+        if self.use_neo4j or self.graph is None:
+            return False
+        target = Path(path) if path else self.graph_path
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "wb") as f:
+                pickle.dump(self.graph, f)
+            logger.info(
+                f"Saved NetworkX knowledge graph to {target} "
+                f"({len(self.graph.nodes)} nodes, {len(self.graph.edges)} edges)"
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Error saving NetworkX knowledge graph: {e}")
+            return False
+
+    def get_stats(self) -> Dict[str, Any]:
+        """Return node and edge statistics for the knowledge graph."""
+        if self.use_neo4j and self.neo4j_driver:
+            try:
+                with self.neo4j_driver.session(database=self.neo4j_database) as session:
+                    node_rec = session.run("MATCH (n:Entity) RETURN count(n) AS c").single()
+                    edge_rec = session.run("MATCH (:Entity)-[r]->(:Entity) RETURN count(r) AS c").single()
+                return {
+                    "backend": "neo4j",
+                    "database": self.neo4j_database,
+                    "nodes": node_rec["c"] if node_rec else 0,
+                    "edges": edge_rec["c"] if edge_rec else 0,
+                }
+            except Exception as e:
+                return {"backend": "neo4j", "database": self.neo4j_database, "error": str(e)}
+        if self.graph is not None:
+            return {
+                "backend": "networkx",
+                "nodes": len(self.graph.nodes),
+                "edges": len(self.graph.edges),
+                "path": str(self.graph_path),
+            }
+        return {"backend": "none", "nodes": 0, "edges": 0}
 
     def _add_sample_knowledge(self):
         """Add comprehensive medical knowledge to NetworkX graph - Common conditions & facts"""
@@ -312,11 +413,32 @@ class KnowledgeGraphRetriever:
         obj: str,
         metadata: Optional[Dict[str, Any]] = None
     ):
-        """Add triple to NetworkX graph"""
+        """Add deduplicated triple with provenance metadata to NetworkX graph"""
+        if not subject or not obj:
+            return
+        meta = dict(metadata or {})
         self.graph.add_node(subject)
         self.graph.add_node(obj)
+
+        # Avoid duplicate (subject, predicate, object) edges
+        existing = self.graph.get_edge_data(subject, obj)
+        if existing:
+            for key, edge_data in existing.items():
+                if edge_data.get("relation") == predicate:
+                    # Enrich citation if missing
+                    if meta.get("citation") and not edge_data.get("citation"):
+                        edge_data.update(meta)
+                    return
+
         self.graph.add_edge(
-            subject, obj, relation=predicate, **(metadata or {}))
+            subject, obj, relation=predicate, **meta)
+
+    @staticmethod
+    def _sanitize_predicate(predicate: str) -> str:
+        safe = re.sub(r"[^A-Z0-9_]", "_", str(predicate).upper()).strip("_") or "RELATED_TO"
+        if safe[0].isdigit():
+            safe = f"REL_{safe}"
+        return safe
 
     def _add_to_neo4j(
         self,
@@ -325,120 +447,249 @@ class KnowledgeGraphRetriever:
         obj: str,
         metadata: Optional[Dict[str, Any]] = None
     ):
-        """Add triple to Neo4j"""
-        if not self.neo4j_driver:
+        """Add a single triple to Neo4j with sanitized relationship type and lowercase index key"""
+        if not self.neo4j_driver or not subject or not obj:
             return
 
-        with self.neo4j_driver.session() as session:
+        safe_predicate = self._sanitize_predicate(predicate)
+
+        with self.neo4j_driver.session(database=self.neo4j_database) as session:
             query = f"""
             MERGE (s:Entity {{name: $subject}})
+            SET s.name_lower = toLower($subject)
             MERGE (o:Entity {{name: $object}})
-            MERGE (s)-[r:{predicate}]->(o)
-            SET r += $metadata
+            SET o.name_lower = toLower($object)
+            MERGE (s)-[r:{safe_predicate}]->(o)
+            SET r += $metadata, r.updated_at = timestamp()
             """
-            session.run(query, subject=subject, object=obj,
-                        metadata=metadata or {})
+            session.run(
+                query,
+                subject=subject,
+                object=obj,
+                metadata=metadata or {},
+            )
+
+    def add_knowledge_batch(
+        self,
+        triples: Iterable[Tuple[Any, ...]],
+        batch_size: Optional[int] = None,
+    ) -> int:
+        """
+        Batch-ingest triples into Neo4j (via UNWIND transactions) or NetworkX.
+
+        Each item can be (subject, predicate, obj) or (subject, predicate, obj, metadata).
+        Returns the number of triples processed.
+        """
+        count = 0
+        if not self.use_neo4j:
+            for item in triples:
+                subj, pred, obj = item[0], item[1], item[2]
+                meta = item[3] if len(item) > 3 else None
+                self._add_to_networkx(subj, pred, obj, meta)
+                count += 1
+            return count
+
+        if not self.neo4j_driver:
+            logger.error("Neo4j driver not initialized; cannot run batch ingest")
+            return 0
+
+        chunk_size = batch_size or getattr(settings, "neo4j_batch_size", 500)
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+
+        for item in triples:
+            subj = str(item[0] or "").strip()
+            pred = str(item[1] or "RELATED_TO").strip()
+            obj = str(item[2] or "").strip()
+            meta = dict(item[3]) if len(item) > 3 and item[3] else {}
+            if not subj or not obj:
+                continue
+            safe_pred = self._sanitize_predicate(pred)
+            grouped.setdefault(safe_pred, []).append(
+                {"subject": subj, "object": obj, "metadata": meta}
+            )
+            count += 1
+
+        def _write_batch(tx, cypher_query: str, rows: List[Dict[str, Any]]):
+            tx.run(cypher_query, rows=rows)
+
+        with self.neo4j_driver.session(database=self.neo4j_database) as session:
+            for safe_pred, rows in grouped.items():
+                query = f"""
+                UNWIND $rows AS row
+                MERGE (s:Entity {{name: row.subject}})
+                SET s.name_lower = toLower(row.subject)
+                MERGE (o:Entity {{name: row.object}})
+                SET o.name_lower = toLower(row.object)
+                MERGE (s)-[r:{safe_pred}]->(o)
+                SET r += row.metadata, r.updated_at = timestamp()
+                """
+                for start in range(0, len(rows), chunk_size):
+                    batch = rows[start : start + chunk_size]
+                    if hasattr(session, "execute_write"):
+                        session.execute_write(_write_batch, query, batch)
+                    else:
+                        session.run(query, rows=batch)
+
+        logger.info(f"Batch-ingested {count} triples into Neo4j ({len(grouped)} relation types)")
+        return count
 
     def query_networkx(self, entities: List[MedicalEntity], top_k: int) -> List[RetrievedEvidence]:
-        """Query NetworkX graph for entities"""
-        evidences = []
+        """Query NetworkX graph for entities with provenance citations"""
+        evidences: List[RetrievedEvidence] = []
+        seen_triples = set()
 
         for entity in entities:
             entity_text = normalize_medical_term(entity.text)
+            if not entity_text:
+                continue
 
-            # Find matching nodes (case-insensitive)
-            matching_nodes = [
-                node for node in self.graph.nodes()
-                if entity_text in normalize_medical_term(str(node))
-            ]
+            # Match nodes cleanly: exact first, then whole-word/substring for terms >= 3 chars
+            scored_nodes = []
+            for node in self.graph.nodes():
+                node_norm = normalize_medical_term(str(node))
+                if not node_norm:
+                    continue
+                if node_norm == entity_text:
+                    scored_nodes.append((node, 0.95))
+                elif len(entity_text) >= 3 and (
+                    entity_text in node_norm or node_norm in entity_text
+                ):
+                    scored_nodes.append((node, 0.85))
 
-            for node in matching_nodes:
-                # Get all edges from this node
+            for node, base_conf in scored_nodes:
                 out_edges = self.graph.out_edges(node, data=True)
                 in_edges = self.graph.in_edges(node, data=True)
 
-                # Create evidence from outgoing edges
-                for source, target, data in out_edges:
-                    relation = data.get('relation', 'RELATED_TO')
-                    target_desc = self.graph.nodes.get(
-                        target, {}).get('description', '')
+                for direction, edge_iter in (("out", out_edges), ("in", in_edges)):
+                    for source, target, data in edge_iter:
+                        relation = data.get("relation", "RELATED_TO")
+                        triple_key = (str(source), str(relation), str(target))
+                        if triple_key in seen_triples:
+                            continue
+                        seen_triples.add(triple_key)
 
-                    content = f"{source} {relation} {target}. {target_desc}"
+                        other_node = target if direction == "out" else source
+                        other_desc = self.graph.nodes.get(other_node, {}).get("description", "")
+                        citation = data.get("citation") or data.get("source") or "Medical Knowledge Graph"
 
-                    evidence = RetrievedEvidence(
-                        source_type="kg",
-                        content=content,
-                        confidence=0.9,  # High confidence for KG facts
-                        metadata={
-                            "subject": source,
-                            "predicate": relation,
-                            "object": target,
-                            "entity_type": entity.entity_type
-                        }
-                    )
-                    evidences.append(evidence)
+                        content = f"{source} {relation} {target}."
+                        if other_desc:
+                            content += f" {other_desc}"
+                        content += f" [Source: {citation}]"
 
-                # Create evidence from incoming edges
-                for source, target, data in in_edges:
-                    relation = data.get('relation', 'RELATED_TO')
-                    source_desc = self.graph.nodes.get(
-                        source, {}).get('description', '')
-
-                    content = f"{source} {relation} {target}. {source_desc}"
-
-                    evidence = RetrievedEvidence(
-                        source_type="kg",
-                        content=content,
-                        confidence=0.9,
-                        metadata={
-                            "subject": source,
-                            "predicate": relation,
-                            "object": target,
-                            "entity_type": entity.entity_type
-                        }
-                    )
-                    evidences.append(evidence)
+                        evidence = RetrievedEvidence(
+                            source_type="kg",
+                            content=content,
+                            confidence=base_conf,
+                            metadata={
+                                "subject": source,
+                                "predicate": relation,
+                                "object": target,
+                                "entity_type": entity.entity_type,
+                                "source": data.get("source", "kg"),
+                                "citation": citation,
+                                "url": data.get("url", ""),
+                            }
+                        )
+                        evidences.append(evidence)
 
         # Sort by confidence and return top k
         evidences.sort(key=lambda x: x.confidence, reverse=True)
         return evidences[:top_k]
 
     def query_neo4j(self, entities: List[MedicalEntity], top_k: int) -> List[RetrievedEvidence]:
-        """Query Neo4j graph for entities"""
+        """Query Neo4j graph with case-insensitive indexed lookup and citation provenance"""
         if not self.neo4j_driver:
             return []
 
-        evidences = []
+        evidences: List[RetrievedEvidence] = []
+        seen_triples = set()
 
-        with self.neo4j_driver.session() as session:
+        with self.neo4j_driver.session(database=self.neo4j_database) as session:
             for entity in entities:
-                # Query for relationships
-                query = """
-                MATCH (s:Entity)-[r]->(o:Entity)
-                WHERE s.name CONTAINS $entity_text OR o.name CONTAINS $entity_text
-                RETURN s.name AS subject, type(r) AS predicate, o.name AS object
-                LIMIT $top_k
-                """
+                term = (entity.text or "").strip()
+                term_lower = normalize_medical_term(term)
+                if not term_lower:
+                    continue
+
+                if len(term_lower) >= 3:
+                    query = """
+                    MATCH (s:Entity)-[r]->(o:Entity)
+                    WHERE coalesce(s.name_lower, toLower(s.name)) = $term_lower
+                       OR coalesce(o.name_lower, toLower(o.name)) = $term_lower
+                       OR coalesce(s.name_lower, toLower(s.name)) CONTAINS $term_lower
+                       OR coalesce(o.name_lower, toLower(o.name)) CONTAINS $term_lower
+                    WITH s, r, o,
+                         CASE WHEN coalesce(s.name_lower, toLower(s.name)) = $term_lower
+                                OR coalesce(o.name_lower, toLower(o.name)) = $term_lower
+                              THEN 0.95 ELSE 0.85 END AS conf
+                    RETURN s.name AS subject,
+                           type(r) AS predicate,
+                           o.name AS object,
+                           r.citation AS citation,
+                           r.source AS source,
+                           r.url AS url,
+                           s.description AS subj_desc,
+                           o.description AS obj_desc,
+                           conf AS confidence
+                    ORDER BY conf DESC
+                    LIMIT $top_k
+                    """
+                else:
+                    query = """
+                    MATCH (s:Entity)-[r]->(o:Entity)
+                    WHERE coalesce(s.name_lower, toLower(s.name)) = $term_lower
+                       OR coalesce(o.name_lower, toLower(o.name)) = $term_lower
+                    RETURN s.name AS subject,
+                           type(r) AS predicate,
+                           o.name AS object,
+                           r.citation AS citation,
+                           r.source AS source,
+                           r.url AS url,
+                           s.description AS subj_desc,
+                           o.description AS obj_desc,
+                           0.95 AS confidence
+                    LIMIT $top_k
+                    """
 
                 results = session.run(
-                    query, entity_text=entity.text, top_k=top_k)
+                    query, term_lower=term_lower, top_k=top_k
+                )
 
                 for record in results:
-                    content = f"{record['subject']} {record['predicate']} {record['object']}"
+                    subj = record["subject"]
+                    pred = record["predicate"]
+                    obj = record["object"]
+                    triple_key = (subj, pred, obj)
+                    if triple_key in seen_triples:
+                        continue
+                    seen_triples.add(triple_key)
+
+                    citation = record.get("citation") or record.get("source") or "Neo4j Knowledge Graph"
+                    desc = record.get("obj_desc") or record.get("subj_desc") or ""
+                    content = f"{subj} {pred} {obj}."
+                    if desc:
+                        content += f" {desc}"
+                    content += f" [Source: {citation}]"
 
                     evidence = RetrievedEvidence(
                         source_type="kg",
                         content=content,
-                        confidence=0.9,
+                        confidence=float(record.get("confidence") or 0.9),
                         metadata={
-                            "subject": record['subject'],
-                            "predicate": record['predicate'],
-                            "object": record['object']
-                        }
+                            "subject": subj,
+                            "predicate": pred,
+                            "object": obj,
+                            "entity_type": entity.entity_type,
+                            "source": record.get("source") or "neo4j",
+                            "citation": citation,
+                            "url": record.get("url") or "",
+                        },
                     )
                     evidences.append(evidence)
 
-        return evidences
+        evidences.sort(key=lambda x: x.confidence, reverse=True)
+        return evidences[:top_k]
 
     def retrieve(self, query: ProcessedQuery, top_k: int = None) -> List[RetrievedEvidence]:
         """

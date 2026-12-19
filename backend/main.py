@@ -1,6 +1,27 @@
 """
 Main FastAPI application for Medical RAG QA System
 """
+import os
+import sys
+import types
+import warnings
+from pathlib import Path
+
+# Support running both from repo root (`backend.main:app`) and when `backend/`
+# is deployed as a Vercel Service root (`main:app`).
+_HERE = Path(__file__).resolve().parent
+if (_HERE / "config.py").exists() and "backend" not in sys.modules:
+    _PARENT = _HERE.parent
+    if _HERE.name == "backend" and (_PARENT / "backend" / "__init__.py").exists():
+        if str(_PARENT) not in sys.path:
+            sys.path.insert(0, str(_PARENT))
+    else:
+        if str(_HERE) not in sys.path:
+            sys.path.insert(0, str(_HERE))
+        _pkg = types.ModuleType("backend")
+        _pkg.__path__ = [str(_HERE)]
+        sys.modules["backend"] = _pkg
+
 from backend.utils import LoggerSetup, format_sources
 from backend.safety import get_safety_reflector
 from backend.generators import get_answer_generator
@@ -15,9 +36,6 @@ from loguru import logger
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, HTTPException
-import os
-import sys
-import warnings
 
 # Fix pydantic and ChromaDB compatibility issues before any imports
 os.environ["CHROMADB_DISABLE_TELEMETRY"] = "true"
@@ -71,13 +89,10 @@ def initialize_all_components():
     agent_controller = get_agent_controller()
     logger.info("✅ Agent controller loaded")
 
-    logger.info("💬 Loading answer generator (BioGPT model)...")
-    answer_generator = get_answer_generator()
-    logger.info("✅ Answer generator loaded")
-    
-    logger.info("🧠 Loading ReAct Agent (Meditron/LangChain)...")
+    logger.info("🧠 Loading ReAct Agent / RAG Generator...")
     react_agent = get_react_agent()
-    logger.info("✅ ReAct Agent loaded")
+    answer_generator = react_agent.fallback_generator
+    logger.info("✅ ReAct Agent & Answer Generator loaded")
 
     logger.info("🛡️  Loading safety reflector...")
     safety_reflector = get_safety_reflector()
@@ -87,12 +102,11 @@ def initialize_all_components():
 
 
 def get_components():
-    """Get pre-initialized components"""
-    global query_preprocessor, agent_controller, answer_generator, safety_reflector
+    """Get pre-initialized components (lazy-initializing if lifespan has not run)"""
+    global query_preprocessor, agent_controller, answer_generator, safety_reflector, react_agent
 
     if query_preprocessor is None:
-        raise RuntimeError(
-            "Components not initialized! Call initialize_all_components() first.")
+        initialize_all_components()
 
     return query_preprocessor, agent_controller, answer_generator, safety_reflector, react_agent
 
@@ -260,15 +274,13 @@ async def get_statistics():
     try:
         _, agent, _, _, _ = get_components()
 
-        # Get vector store stats
+        # Get vector store & knowledge graph stats
         vector_stats = agent.vector_retriever.get_collection_stats()
+        kg_stats = agent.kg_retriever.get_stats()
 
         return {
             "vector_store": vector_stats,
-            "knowledge_graph": {
-                "nodes": len(agent.kg_retriever.graph.nodes) if agent.kg_retriever.graph else 0,
-                "edges": len(agent.kg_retriever.graph.edges) if agent.kg_retriever.graph else 0
-            }
+            "knowledge_graph": kg_stats,
         }
     except Exception as e:
         logger.error(f"Error getting statistics: {e}")

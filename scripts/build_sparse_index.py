@@ -1,141 +1,64 @@
 """
-Build BM25 sparse retrieval index
+Build BM25 sparse retrieval index using the exact same chunked corpus and
+citation metadata as ChromaDB so RRF fusion merges identical documents cleanly.
 """
+import argparse
 import sys
 from pathlib import Path
 
-# Add backend to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+PROJECT_ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.retrievers.sparse_retriever import get_sparse_retriever
-from backend.config import settings
 from loguru import logger
-import json
-
-# Configure logger
-logger.remove()
-logger.add(sys.stdout, level="INFO")
-logger.add(settings.log_file, rotation="500 MB", level="DEBUG")
+from backend.config import settings
+from backend.retrievers.sparse_retriever import get_sparse_retriever
+from scripts.build_vector_store import load_all_prepared_chunks
 
 
-def load_medquad_documents():
-    """Load MedQuAD documents from processed JSON"""
-    medquad_file = settings.data_dir / "medquad_processed.json"
-    
-    if not medquad_file.exists():
-        logger.error(f"MedQuAD processed file not found: {medquad_file}")
-        logger.info("Run 'python scripts/process_medquad.py' first")
-        return [], []
-    
-    logger.info(f"Loading MedQuAD dataset from {medquad_file}")
-    
-    with open(medquad_file, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-    
-    documents = []
-    metadatas = []
-    
-    for item in data:
-        # Combine question and answer for indexing
-        doc_text = f"Question: {item['question']}\nAnswer: {item['answer']}"
-        documents.append(doc_text)
-        
-        metadata = {
-            'source': 'MedQuAD',
-            'category': item.get('category', 'Unknown'),
-            'focus': item.get('focus', 'General'),
-            'question': item['question']
-        }
-        metadatas.append(metadata)
-    
-    logger.info(f"Loaded {len(documents)} MedQuAD documents")
-    return documents, metadatas
-
-
-def load_pubmed_documents():
-    """Load sample PubMed documents"""
-    # Sample PubMed abstracts for testing
-    # In production, this would load from actual PubMed data
-    documents = [
-        "Metformin is a biguanide antihyperglycemic agent used for treating non-insulin-dependent diabetes mellitus (NIDDM). "
-        "It improves glycemic control by decreasing hepatic glucose production, decreasing glucose absorption and increasing insulin-mediated glucose uptake.",
-        
-        "Hypertension is a common condition in which the long-term force of the blood against artery walls is high enough to cause health problems. "
-        "Treatment typically includes lifestyle changes and medications such as ACE inhibitors, ARBs, calcium channel blockers, and diuretics.",
-        
-        "Type 2 diabetes is characterized by insulin resistance and relative insulin deficiency. "
-        "First-line treatment includes metformin, along with lifestyle modifications including diet and exercise."
-    ]
-    
-    metadatas = [
-        {'source': 'PubMed', 'pmid': 'SAMPLE001', 'title': 'Metformin Overview'},
-        {'source': 'PubMed', 'pmid': 'SAMPLE002', 'title': 'Hypertension Treatment'},
-        {'source': 'PubMed', 'pmid': 'SAMPLE003', 'title': 'Type 2 Diabetes Management'}
-    ]
-    
-    logger.info(f"Loaded {len(documents)} PubMed documents")
-    return documents, metadatas
-
-
-def build_sparse_index():
-    """Build the BM25 sparse index"""
+def build_sparse_index(chunk_size: int = None, chunk_overlap: int = None) -> bool:
+    """Build the BM25 sparse index from all chunked and cited documents."""
     logger.info("Building BM25 sparse index")
-    
-    # Get retriever
-    retriever = get_sparse_retriever()
-    
-    # Load documents
-    medquad_docs, medquad_meta = load_medquad_documents()
-    pubmed_docs, pubmed_meta = load_pubmed_documents()
-    
-    # Combine all documents
-    all_documents = medquad_docs + pubmed_docs
-    all_metadatas = medquad_meta + pubmed_meta
-    
-    # Generate IDs
-    ids = [f"doc_{i}" for i in range(len(all_documents))]
-    
-    if not all_documents:
+    chunks = load_all_prepared_chunks(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+
+    if not chunks:
         logger.error("No documents to add to BM25 index!")
         return False
-    
-    # Build index
-    logger.info(f"Building BM25 index for {len(all_documents)} documents")
+
+    documents = [c.content for c in chunks]
+    metadatas = [c.metadata for c in chunks]
+    ids = [c.chunk_id for c in chunks]
+
+    retriever = get_sparse_retriever()
     success = retriever.build_index(
-        documents=all_documents,
-        metadatas=all_metadatas,
-        ids=ids
+        documents=documents,
+        metadatas=metadatas,
+        ids=ids,
     )
-    
+
     if success:
         logger.info("✓ BM25 sparse index built successfully")
-        
-        # Show stats
-        stats = retriever.get_stats()
-        logger.info(f"Stats: {stats}")
+        logger.info(f"Stats: {retriever.get_stats()}")
     else:
         logger.error("✗ Failed to build BM25 index")
-    
+
     return success
 
 
 def main():
-    """Main function"""
-    logger.info("Starting BM25 sparse index build process")
-    
-    # Ensure data directory exists
+    """CLI entrypoint."""
+    parser = argparse.ArgumentParser(description="Build BM25 sparse index from chunked medical documents")
+    parser.add_argument("--chunk-size", type=int, default=settings.chunk_size, help="Chunk size in words")
+    parser.add_argument("--chunk-overlap", type=int, default=settings.chunk_overlap, help="Overlap in words")
+    args = parser.parse_args()
+
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Build sparse index
-    success = build_sparse_index()
-    
+
+    success = build_sparse_index(chunk_size=args.chunk_size, chunk_overlap=args.chunk_overlap)
     if success:
         logger.info("\n✓ BM25 sparse index build complete!")
         logger.info(f"Location: {settings.data_dir / 'bm25_index.pkl'}")
-        logger.info("\nYou can now use sparse retrieval in your queries!")
     else:
         logger.error("\n✗ BM25 index build failed")
-        logger.info("Make sure to run 'python scripts/process_medquad.py' first")
 
 
 if __name__ == "__main__":

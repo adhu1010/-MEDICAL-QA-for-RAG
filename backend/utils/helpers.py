@@ -107,12 +107,15 @@ class LoggerSetup:
     
     @staticmethod
     def setup(log_file: str = "./logs/app.log", level: str = "INFO"):
-        """Configure logger"""
-        logger.add(
-            log_file,
-            rotation="10 MB",
-            retention="10 days",
-            level=level,
-            format="{time:YYYY-MM-DD HH:mm:ss} | {level} | {name}:{function}:{line} - {message}"
-        )
+        """Configure logger (safe on read-only serverless filesystems)"""
+        try:
+            logger.add(
+                log_file,
+                rotation="10 MB",
+                retention="10 days",
+                level=level,
+                format="{time:YYYY-MM-DD HH:mm:ss} | {level} | {name}:{function}:{line} - {message}"
+            )
+        except OSError:
+            pass
         return logger

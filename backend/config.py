@@ -15,11 +15,30 @@ class Settings(BaseSettings):
     openai_api_key: Optional[str] = Field(None, env="OPENAI_API_KEY")
     huggingface_api_key: Optional[str] = Field(None, env="HUGGINGFACE_API_KEY")
 
-    # Neo4j Configuration
+    # Neo4j Configuration (supports local Neo4j and cloud-managed AuraDB neo4j+s://)
     neo4j_enabled: bool = Field(False, env="NEO4J_ENABLED")
     neo4j_uri: str = Field("bolt://localhost:7687", env="NEO4J_URI")
     neo4j_user: str = Field("neo4j", env="NEO4J_USER")
     neo4j_password: str = Field("password", env="NEO4J_PASSWORD")
+    neo4j_database: str = Field("neo4j", env="NEO4J_DATABASE")
+    neo4j_max_connection_pool_size: int = Field(50, env="NEO4J_MAX_CONNECTION_POOL_SIZE")
+    neo4j_connection_timeout: float = Field(15.0, env="NEO4J_CONNECTION_TIMEOUT")
+    neo4j_batch_size: int = Field(500, env="NEO4J_BATCH_SIZE")
+    neo4j_fallback_to_networkx: bool = Field(True, env="NEO4J_FALLBACK_TO_NETWORKX")
+
+    # ChromaDB Configuration ("local", "http", or "cloud")
+    chroma_mode: str = Field("local", env="CHROMA_MODE")
+    chroma_host: Optional[str] = Field(None, env="CHROMA_HOST")
+    chroma_port: int = Field(8000, env="CHROMA_PORT")
+    chroma_ssl: bool = Field(True, env="CHROMA_SSL")
+    chroma_api_key: Optional[str] = Field(None, env="CHROMA_API_KEY")
+    chroma_tenant: str = Field("default_tenant", env="CHROMA_TENANT")
+    chroma_database: str = Field("default_database", env="CHROMA_DATABASE")
+    chroma_collection_name: str = Field("medical_documents", env="CHROMA_COLLECTION_NAME")
+    chroma_batch_size: int = Field(500, env="CHROMA_BATCH_SIZE")
+    chroma_hnsw_m: int = Field(32, env="CHROMA_HNSW_M")
+    chroma_hnsw_construction_ef: int = Field(200, env="CHROMA_HNSW_CONSTRUCTION_EF")
+    chroma_hnsw_search_ef: int = Field(100, env="CHROMA_HNSW_SEARCH_EF")
 
     # Paths
     base_dir: Path = Path(__file__).parent.parent
@@ -29,15 +48,26 @@ class Settings(BaseSettings):
     medquad_path: Path = Field(default_factory=lambda: Path("./data/medquad"))
     pubmed_path: Path = Field(default_factory=lambda: Path("./data/pubmed"))
     umls_path: Path = Field(default_factory=lambda: Path("./data/umls"))
+    custom_docs_path: Path = Field(default_factory=lambda: Path("./data/custom"))
+    kg_store_path: Path = Field(default_factory=lambda: Path("./data/knowledge_graph.pkl"), env="KG_STORE_PATH")
     log_file: Path = Field(default_factory=lambda: Path("./logs/app.log"))
 
+    # Chunking Settings (word counts tuned to stay under BioBERT's 512-token window)
+    chunk_size: int = Field(300, env="CHUNK_SIZE")
+    chunk_overlap: int = Field(50, env="CHUNK_OVERLAP")
+
     # Model Configuration
+    embedding_backend: str = Field("auto", env="EMBEDDING_BACKEND")
     embedding_model: str = Field(
         "./models/biobert-base-cased-v1.2", env="EMBEDDING_MODEL")
+    embedding_device: Optional[str] = Field(None, env="EMBEDDING_DEVICE")
+    normalize_embeddings: bool = Field(True, env="NORMALIZE_EMBEDDINGS")
 
-    # LLM Backend Selection: "ollama" or "huggingface"
-    # Use Ollama by default
-    llm_backend: str = Field("ollama", env="LLM_BACKEND")
+    # LLM Backend Selection: "auto", "ollama", "openai", "huggingface_api", or "huggingface"
+    llm_backend: str = Field("auto", env="LLM_BACKEND")
+    openai_base_url: Optional[str] = Field(None, env="OPENAI_BASE_URL")
+    openai_model: str = Field("gpt-4o-mini", env="OPENAI_MODEL")
+    ai_gateway_api_key: Optional[str] = Field(None, env="AI_GATEWAY_API_KEY")
 
     # Ollama Configuration (for Meditron and other models)
     ollama_base_url: str = Field(
@@ -84,10 +114,20 @@ class Settings(BaseSettings):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        # Create directories if they don't exist
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.vector_store_path.mkdir(parents=True, exist_ok=True)
-        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        is_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+        if is_serverless and str(self.log_file).startswith("./logs"):
+            self.log_file = Path("/tmp/app.log")
+        # Create writable directories when possible (Vercel bundle root is read-only)
+        for path_to_mk in (
+            self.data_dir if not is_serverless else None,
+            self.vector_store_path if (not is_serverless and str(self.chroma_mode).lower() == "local") else None,
+            self.log_file.parent,
+        ):
+            if path_to_mk is not None:
+                try:
+                    path_to_mk.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
 
 
 # Global settings instance
